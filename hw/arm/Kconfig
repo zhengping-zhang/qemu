@@ -630,6 +630,10 @@ config AIROHA_AN7581
     select AIROHA_WDT
     select AIROHA_ETH
     select AIROHA_GSW
+    select PCI
+    select PCI_EXPRESS
+    select MSI_NONBROKEN
+    select PCIE_PORT
     select ARM_GIC
     select SERIAL_MM
     select UNIMP

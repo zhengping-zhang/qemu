@@ -52,9 +52,6 @@ static const struct {
     { 0x1fab0000, 0x3e00, "airoha.usb0" },
     { 0x1fad0000, 0x3e00, "airoha.usb1" },
     { 0x1fb70000, 0x1000, "airoha.crypto" },
-    { 0x1fc00000, 0x1670, "airoha.pcie0" },
-    { 0x1fc20000, 0x1670, "airoha.pcie1" },
-    { 0x1fc40000, 0x1670, "airoha.pcie2" },
 };
 
 static void airoha_an7581_init(Object *obj)
@@ -69,6 +66,14 @@ static void airoha_an7581_init(Object *obj)
     object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
     object_initialize_child(obj, "eth", &s->eth, TYPE_AIROHA_ETH);
     object_initialize_child(obj, "gsw", &s->gsw, TYPE_AIROHA_GSW);
+    object_initialize_child(obj, "pcie-phy", &s->pcie_phy,
+                            TYPE_AIROHA_PCIE_PHY);
+    for (size_t i = 0; i < AIROHA_AN7581_NUM_PCIE; i++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "pcie%zu", i);
+        object_initialize_child(obj, name, &s->pcie[i], TYPE_AIROHA_PCIE);
+    }
 
     s->scu.sysctrl = &s->sysctrl;
     s->scu.watchdog = &s->watchdog;
@@ -79,6 +84,9 @@ static void airoha_an7581_init(Object *obj)
     s->gsw.eth = &s->eth;
     s->scu.eth = &s->eth;
     s->scu.gsw = &s->gsw;
+    for (size_t i = 0; i < AIROHA_AN7581_NUM_PCIE; i++) {
+        s->pcie[i].phy = &s->pcie_phy;
+    }
 }
 
 static void airoha_an7581_realize(DeviceState *dev, Error **errp)
@@ -255,6 +263,57 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->gsw), 0,
                        qdev_get_gpio_in(gicdev, 31));
 
+    /*
+     * PCIe PHY and three MediaTek/Airoha Gen3 PCIe host controllers.
+     * The PHY register windows are mapped so the stock phy-airoha-pcie
+     * driver's init sequence succeeds; the host is wired to SPI 39..41.
+     */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pcie_phy), errp)) {
+        return;
+    }
+    {
+        static const hwaddr phy_addrs[AIROHA_PCIE_PHY_NUM_BLOCKS] = {
+            [AIROHA_PCIE_PHY_CSR2L]   = 0x1fa5a000,
+            [AIROHA_PCIE_PHY_PMA0]    = 0x1fa5b000,
+            [AIROHA_PCIE_PHY_PMA1]    = 0x1fa5c000,
+            [AIROHA_PCIE_PHY_P0_DTIME] = 0x1fc10000,
+            [AIROHA_PCIE_PHY_P1_DTIME] = 0x1fc30000,
+            [AIROHA_PCIE_PHY_RX_AEQ]  = 0x1fc15000,
+        };
+        for (size_t j = 0; j < AIROHA_PCIE_PHY_NUM_BLOCKS; j++) {
+            sysbus_mmio_map(SYS_BUS_DEVICE(&s->pcie_phy), j, phy_addrs[j]);
+        }
+    }
+    {
+        static const hwaddr pcie_bases[AIROHA_AN7581_NUM_PCIE] = {
+            0x1fc00000, 0x1fc20000, 0x1fc40000,
+        };
+        static const hwaddr pcie_mem_bases[AIROHA_AN7581_NUM_PCIE] = {
+            0x20000000, 0x24000000, 0x28000000,
+        };
+        static const int pcie_spis[AIROHA_AN7581_NUM_PCIE] = {
+            39, 40, 41,
+        };
+        static const char *const pcie_paths[AIROHA_AN7581_NUM_PCIE] = {
+            "0000:00", "0001:00", "0002:00",
+        };
+
+        for (size_t j = 0; j < AIROHA_AN7581_NUM_PCIE; j++) {
+            DeviceState *pdev = DEVICE(&s->pcie[j]);
+
+            qdev_prop_set_uint64(pdev, "mem-base", pcie_mem_bases[j]);
+            qdev_prop_set_uint64(pdev, "mem-size", 0x4000000);
+            qdev_prop_set_string(pdev, "bus-path", pcie_paths[j]);
+            qdev_prop_set_uint8(pdev, "chassis", j + 1);
+            if (!sysbus_realize(SYS_BUS_DEVICE(pdev), errp)) {
+                return;
+            }
+            sysbus_mmio_map(SYS_BUS_DEVICE(pdev), 0, pcie_bases[j]);
+            sysbus_connect_irq(SYS_BUS_DEVICE(pdev), 0,
+                               qdev_get_gpio_in(gicdev, pcie_spis[j]));
+        }
+    }
+
     /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
     s->uart1 = serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
                               qdev_get_gpio_in(gicdev,
@@ -323,6 +382,8 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "airoha,en7581-wdt",
         "airoha,en7581-eth",
         "airoha,en7581-switch",
+        "airoha,en7581-pcie",
+        "airoha,en7581-pcie-phy",
     };
     static const char * const cpu_props_to_nop[] = {
         "operating-points-v2",
