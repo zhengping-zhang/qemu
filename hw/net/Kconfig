@@ -59,6 +59,12 @@ config VMXNET3_PCI
     default y if PCI_DEVICES
     depends on PCI
 
+config AIROHA_ETH
+    bool
+
+config AIROHA_GSW
+    bool
+
 config SMC91C111
     bool
 

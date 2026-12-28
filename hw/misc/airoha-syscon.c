@@ -22,6 +22,8 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/airoha-syscon.h"
+#include "hw/net/airoha-eth.h"
+#include "hw/net/airoha-gsw.h"
 #include "hw/watchdog/airoha-wdt.h"
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
@@ -51,6 +53,10 @@
 #define SCU_RST1_TIMER           BIT(8)
 #define SCU_RST1_UART            BIT(12)
 #define SCU_RST1_GPIO            BIT(13)
+#define SCU_RST1_FE_PDMA         BIT(1)
+#define SCU_RST1_FE_QDMA         BIT(2)
+#define SCU_RST1_FE              BIT(21)
+#define SCU_RST1_GSW             BIT(23)
 
 /* chip SCU clock source/divider and gating registers */
 #define CHIP_SCU_GSW_CLK_DIV_SEL     0x1b4
@@ -246,6 +252,13 @@ static void airoha_syscon_apply_reset1(AirohaSysconState *s,
     }
     if ((asserted & SCU_RST1_GPIO) && s->sysctrl) {
         device_cold_reset(DEVICE(s->sysctrl));
+    }
+    if ((asserted & (SCU_RST1_FE | SCU_RST1_FE_PDMA | SCU_RST1_FE_QDMA)) &&
+        s->eth) {
+        device_cold_reset(DEVICE(s->eth));
+    }
+    if ((asserted & SCU_RST1_GSW) && s->gsw) {
+        device_cold_reset(DEVICE(s->gsw));
     }
 }
 

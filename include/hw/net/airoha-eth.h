@@ -1,0 +1,65 @@
+/*
+ * Airoha AN7581 / EN7581 frame engine, QDMA and GDM1 conduit
+ *
+ * Minimal model sufficient for the stock Linux airoha_eth driver to
+ * probe, register the GDM1 DSA conduit and move frames between the
+ * switch CPU port and the four QDMA TX/RX rings.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_NET_AIROHA_ETH_H
+#define HW_NET_AIROHA_ETH_H
+
+#include "hw/core/irq.h"
+#include "hw/core/sysbus.h"
+#include "qom/object.h"
+
+struct AirohaGswState;
+struct AirohaEthState;
+
+#define TYPE_AIROHA_ETH "airoha-eth"
+OBJECT_DECLARE_SIMPLE_TYPE(AirohaEthState, AIROHA_ETH)
+
+#define AIROHA_ETH_NUM_IRQS          10
+#define AIROHA_ETH_NUM_QDMA          2
+#define AIROHA_ETH_NUM_TX_RINGS      32
+#define AIROHA_ETH_NUM_RX_RINGS      32
+#define AIROHA_ETH_TX_DESC_NUM       1024
+#define AIROHA_ETH_NUM_TX_IRQ_QUEUES 2
+
+typedef struct AirohaQdmaIrqQueue {
+    uint32_t rd;
+    uint32_t wr;
+    uint32_t pending;
+} AirohaQdmaIrqQueue;
+
+typedef struct AirohaQdmaState {
+    struct AirohaEthState *eth;
+    int id;
+    MemoryRegion iomem;
+    uint32_t regs[0x2000 / 4];
+    AirohaQdmaIrqQueue tx_irq[AIROHA_ETH_NUM_TX_IRQ_QUEUES];
+} AirohaQdmaState;
+
+struct AirohaEthState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion fe_iomem;
+    AirohaQdmaState qdma[AIROHA_ETH_NUM_QDMA];
+    qemu_irq irqs[AIROHA_ETH_NUM_IRQS];
+
+    struct AirohaGswState *gsw;
+
+    /*
+     * The DTS describes 0x2600 bytes, but page granular ioremap makes
+     * the whole third page accessible (e.g. GDM4 offsets up to 0x27fc).
+     */
+    uint32_t fe_regs[0x3000 / 4];
+};
+
+/* Called by the switch model to deliver a frame to the GDM1 conduit. */
+void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
+                              size_t len);
+
+#endif /* HW_NET_AIROHA_ETH_H */

@@ -628,6 +628,8 @@ config AIROHA_AN7581
     depends on TCG && AARCH64
     select AIROHA_SYSCON
     select AIROHA_WDT
+    select AIROHA_ETH
+    select AIROHA_GSW
     select ARM_GIC
     select SERIAL_MM
     select UNIMP

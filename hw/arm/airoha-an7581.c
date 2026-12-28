@@ -51,7 +51,6 @@ static const struct {
     { 0x1faa1000, 0xc04, "airoha.trng" },
     { 0x1fab0000, 0x3e00, "airoha.usb0" },
     { 0x1fad0000, 0x3e00, "airoha.usb1" },
-    { 0x1fb50000, 0x2600, "airoha.eth" },
     { 0x1fb70000, 0x1000, "airoha.crypto" },
     { 0x1fc00000, 0x1670, "airoha.pcie0" },
     { 0x1fc20000, 0x1670, "airoha.pcie1" },
@@ -68,11 +67,18 @@ static void airoha_an7581_init(Object *obj)
     object_initialize_child(obj, "pbus-csr", &s->pbus_csr, TYPE_AIROHA_SYSCON);
     object_initialize_child(obj, "sysctrl", &s->sysctrl, TYPE_AIROHA_SYSCON);
     object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
+    object_initialize_child(obj, "eth", &s->eth, TYPE_AIROHA_ETH);
+    object_initialize_child(obj, "gsw", &s->gsw, TYPE_AIROHA_GSW);
 
     s->scu.sysctrl = &s->sysctrl;
     s->scu.watchdog = &s->watchdog;
     s->watchdog.scu = &s->scu;
     s->watchdog.chip_scu = &s->chip_scu;
+
+    s->eth.gsw = &s->gsw;
+    s->gsw.eth = &s->eth;
+    s->scu.eth = &s->eth;
+    s->scu.gsw = &s->gsw;
 }
 
 static void airoha_an7581_realize(DeviceState *dev, Error **errp)
@@ -224,6 +230,31 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->watchdog), 0,
                        qdev_get_gpio_in(gicdev, 25));
 
+    /* Frame engine + QDMA0/1 + GDM1 conduit */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->eth), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->eth), 0, 0x1fb50000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->eth), 1, 0x1fb54000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->eth), 2, 0x1fb56000);
+    {
+        static const int eth_spis[AIROHA_ETH_NUM_IRQS] = {
+            37, 55, 56, 57, 38, 58, 59, 60, 49, 64,
+        };
+        for (size_t j = 0; j < ARRAY_SIZE(eth_spis); j++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(&s->eth), j,
+                               qdev_get_gpio_in(gicdev, eth_spis[j]));
+        }
+    }
+
+    /* Integrated Ethernet switch (GSW) */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->gsw), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->gsw), 0, 0x1fb58000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->gsw), 0,
+                       qdev_get_gpio_in(gicdev, 31));
+
     /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
     s->uart1 = serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
                               qdev_get_gpio_in(gicdev,
@@ -290,6 +321,8 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "airoha,en7581-pbus-csr",
         "simple-mfd", /* system-controller: pinctrl/gpio/pwm parent */
         "airoha,en7581-wdt",
+        "airoha,en7581-eth",
+        "airoha,en7581-switch",
     };
     static const char * const cpu_props_to_nop[] = {
         "operating-points-v2",
@@ -378,6 +411,27 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
 
         fdt_setprop(fdt, cpu, "reg", reg, sizeof(reg));
         fdt_setprop(fdt, cpu, "interrupts", irq, sizeof(irq));
+    }
+
+    /*
+     * The frame engine driver falls back to dmam_alloc_coherent() when
+     * memory-region is absent.  We removed /reserved-memory above, so
+     * drop the reserved-memory references as well.
+     */
+    soc = fdt_node_offset_by_compatible(fdt, -1, "airoha,en7581-eth");
+    if (soc >= 0) {
+        static const char *const eth_props_to_nop[] = {
+            "memory-region",
+            "memory-region-names",
+            "airoha,npu",
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(eth_props_to_nop); i++) {
+            if (fdt_nop_property(fdt, soc, eth_props_to_nop[i]) < 0) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "airoha-an7581: failed to nop eth prop %s\n",
+                              eth_props_to_nop[i]);
+            }
+        }
     }
 
     chosen = fdt_path_offset(fdt, "/chosen");

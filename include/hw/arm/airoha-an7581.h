@@ -10,6 +10,8 @@
 #include "target/arm/cpu.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/misc/airoha-syscon.h"
+#include "hw/net/airoha-eth.h"
+#include "hw/net/airoha-gsw.h"
 #include "hw/watchdog/airoha-wdt.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -44,6 +46,8 @@ struct AirohaAn7581State {
     AirohaSysconState pbus_csr;
     AirohaSysconState sysctrl;
     AirohaWdtState watchdog;
+    AirohaEthState eth;
+    AirohaGswState gsw;
     struct SerialMM *uart1;
 };
 

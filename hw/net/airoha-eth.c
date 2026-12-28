@@ -1,0 +1,844 @@
+/*
+ * Airoha AN7581 / EN7581 frame engine, QDMA and GDM1 conduit
+ *
+ * Minimal model for the stock Linux airoha_eth driver:
+ *   - FE register file (0x1fb50000, 0x2600 bytes)
+ *   - QDMA0/QDMA1 register file (0x1fb54000 / 0x1fb56000, 0x2000 bytes)
+ *   - TX descriptor rings (32 rings per QDMA, 1024 x 32 byte descriptors)
+ *   - RX descriptor rings (32 rings per QDMA)
+ *   - GDM1 connected to the switch CPU port (port 6)
+ *
+ * PPE/NPU offload and QoS are deliberately not modelled; frames are
+ * passed between the QDMA rings and the switch CPU port in software.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "hw/net/airoha-eth.h"
+#include "hw/net/airoha-gsw.h"
+#include "hw/core/qdev-properties.h"
+#include "net/checksum.h"
+#include "net/eth.h"
+#include "qapi/error.h"
+#include "qemu/bswap.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "system/address-spaces.h"
+#include "system/dma.h"
+#include "system/memory.h"
+
+#define FE_MMIO_SIZE        0x3000
+#define QDMA_MMIO_SIZE      0x2000
+
+#define FE_REG_MC_VLAN_CFG        0x2104
+#define FE_REG_PPE1_RAM_CTRL      (0x0c00 + 0x31c)
+#define FE_REG_PPE2_RAM_CTRL      (0x1c00 + 0x31c)
+
+#define QDMA_DESC_WORDS           8
+#define QDMA_DESC_SIZE            (QDMA_DESC_WORDS * 4)
+
+#define QDMA_REG_GLOBAL_CFG       0x0004
+#define QDMA_GLOBAL_TX_BUSY       BIT(1)
+#define QDMA_GLOBAL_RX_EN         BIT(2)
+#define QDMA_GLOBAL_RX_BUSY       BIT(3)
+#define QDMA_GLOBAL_RESET         BIT(23)
+#define QDMA_GLOBAL_RESET_DONE    BIT(22)
+
+#define QDMA_REG_LMGR_INIT_CFG    0x1000
+
+/* TX descriptor control bits */
+#define QDMA_DESC_DONE            BIT(31)
+#define QDMA_DESC_MORE            BIT(29)
+#define QDMA_DESC_LEN_MASK        0xffff
+
+/* TX message 0 bits */
+#define QDMA_TXMSG_SP_TAG_SHIFT   14
+#define QDMA_TXMSG_SP_TAG_MASK    0xffff
+#define QDMA_TXMSG_ICO            BIT(13)
+#define QDMA_TXMSG_UCO            BIT(12)
+#define QDMA_TXMSG_TCO            BIT(11)
+#define QDMA_TXMSG_TSO            BIT(10)
+
+/* TX message 1 bits */
+#define QDMA_TXMSG_FPORT_SHIFT    20
+#define QDMA_TXMSG_FPORT_MASK     0xf
+
+/* RX message 0 bits */
+#define QDMA_RXMSG_SPTAG_SHIFT    14
+#define QDMA_RXMSG_SPTAG_MASK     0xff
+
+#define QDMA_RX_RING_1            1
+#define QDMA_MAX_TX_FRAME         65536
+
+static inline uint32_t qdma_status_off(int idx)
+{
+    switch (idx) {
+    case 0: return 0x0020;
+    case 1: return 0x0024;
+    case 2: return 0x0720;
+    case 3: return 0x0724;
+    default: return 0x0730;
+    }
+}
+
+static inline uint32_t qdma_enable_off(int bank, int idx)
+{
+    switch (idx) {
+    case 0: return 0x0028 + (bank << 3);
+    case 1: return 0x002c + (bank << 3);
+    case 2: return 0x0740 + (bank << 5);
+    case 3: return 0x0744 + (bank << 5);
+    default: return 0x0750 + (bank << 5);
+    }
+}
+
+static inline uint32_t qdma_tx_ring_base_off(int qid)
+{
+    return qid < 8 ? 0x0100 + (qid << 5) : 0x0b00 + ((qid - 8) << 5);
+}
+
+static inline uint32_t qdma_tx_ring_cpu_off(int qid)
+{
+    return qdma_tx_ring_base_off(qid) + 0x08;
+}
+
+static inline uint32_t qdma_tx_ring_dma_off(int qid)
+{
+    return qdma_tx_ring_base_off(qid) + 0x0c;
+}
+
+static inline uint32_t qdma_rx_ring_base_off(int qid)
+{
+    return qid < 16 ? 0x0200 + (qid << 5) : 0x0e00 + ((qid - 16) << 5);
+}
+
+static inline uint32_t qdma_rx_ring_size_off(int qid)
+{
+    return qdma_rx_ring_base_off(qid) + 0x04;
+}
+
+static inline uint32_t qdma_rx_ring_cpu_off(int qid)
+{
+    return qdma_rx_ring_base_off(qid) + 0x08;
+}
+
+static inline uint32_t qdma_rx_ring_dma_off(int qid)
+{
+    return qdma_rx_ring_base_off(qid) + 0x0c;
+}
+
+static inline uint32_t qdma_tx_irq_base_off(int id)
+{
+    return id ? 0x0048 : 0x0050;
+}
+
+static inline uint32_t qdma_tx_irq_cfg_off(int id)
+{
+    return id ? 0x004c : 0x0054;
+}
+
+static inline uint32_t qdma_tx_irq_clear_off(int id)
+{
+    return id ? 0x0064 : 0x0058;
+}
+
+static inline uint32_t qdma_tx_irq_status_off(int id)
+{
+    return id ? 0x0068 : 0x005c;
+}
+
+/* ------------------------------------------------------------------ */
+/* DMA helpers                                                         */
+
+static MemTxResult eth_dma_read(dma_addr_t addr, void *buf, size_t len)
+{
+    return dma_memory_read(&address_space_memory, addr, buf, len,
+                           MEMTXATTRS_UNSPECIFIED);
+}
+
+static MemTxResult eth_dma_write(dma_addr_t addr, const void *buf, size_t len)
+{
+    return dma_memory_write(&address_space_memory, addr, buf, len,
+                            MEMTXATTRS_UNSPECIFIED);
+}
+
+/* ------------------------------------------------------------------ */
+/* Checksum and TSO offload                                            */
+
+static uint16_t eth_csum_fold32(uint32_t sum)
+{
+    while (sum >> 16) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    return ~sum & 0xffff;
+}
+
+static uint32_t eth_csum_add(uint32_t sum, const uint8_t *p, size_t len)
+{
+    return net_checksum_add_cont(len, (uint8_t *)p, 0) + sum;
+}
+
+static bool eth_parse_l3l4(uint8_t *f, size_t len, size_t *l3, int *ipver,
+                           size_t *l4, int *proto)
+{
+    size_t off = 12;
+    uint16_t et;
+
+    if (len < 14) {
+        return false;
+    }
+    et = lduw_be_p(f + off);
+    while ((et == 0x8100 || et == 0x88a8) && off + 6 <= len) {
+        off += 4;
+        et = lduw_be_p(f + off);
+    }
+    off += 2;
+    *l3 = off;
+    if (et == 0x0800 && len >= off + 20) {
+        *ipver = 4;
+        *l4 = off + (f[off] & 0xf) * 4;
+        *proto = f[off + 9];
+    } else if (et == 0x86dd && len >= off + 40) {
+        *ipver = 6;
+        *l4 = off + 40;
+        *proto = f[off + 6];
+    } else {
+        return false;
+    }
+    return (*proto == 6 || *proto == 17) && *l4 + 8 <= len;
+}
+
+static void eth_fix_checksums(uint8_t *f, size_t len)
+{
+    size_t l3, l4, l4len;
+    int ipver, proto;
+    uint32_t sum = 0;
+    uint16_t c;
+    int coff;
+
+    if (!eth_parse_l3l4(f, len, &l3, &ipver, &l4, &proto)) {
+        return;
+    }
+    if (ipver == 4) {
+        size_t tot = lduw_be_p(f + l3 + 2);
+        if (l3 + tot <= len) {
+            len = l3 + tot;
+        }
+        stw_be_p(f + l3 + 10, 0);
+        stw_be_p(f + l3 + 10,
+                 eth_csum_fold32(eth_csum_add(0, f + l3, l4 - l3)));
+        sum = eth_csum_add(sum, f + l3 + 12, 8);
+    } else {
+        size_t pl = lduw_be_p(f + l3 + 4);
+        if (l3 + 40 + pl <= len) {
+            len = l3 + 40 + pl;
+        }
+        sum = eth_csum_add(sum, f + l3 + 8, 32);
+    }
+    l4len = len - l4;
+    sum += proto + l4len;
+    coff = proto == 6 ? 16 : 6;
+    if (l4 + coff + 2 > len) {
+        return;
+    }
+    stw_be_p(f + l4 + coff, 0);
+    sum = eth_csum_add(sum, f + l4, l4len);
+    c = eth_csum_fold32(sum);
+    if (proto == 17 && c == 0) {
+        c = 0xffff;
+    }
+    stw_be_p(f + l4 + coff, c);
+}
+
+static void eth_tx_sink(AirohaEthState *s, uint8_t *f, size_t len,
+                        uint16_t tag)
+{
+    if (s->gsw) {
+        airoha_gsw_tx_from_cpu(s->gsw, f, len, tag);
+    }
+}
+
+static void eth_tso_segment(AirohaEthState *s, uint8_t *f, size_t len,
+                            uint16_t tag)
+{
+    size_t l3, l4, hlen, payload, off;
+    int ipver, proto;
+    uint16_t mss, ipid;
+    uint32_t seq;
+    uint8_t flags;
+    g_autofree uint8_t *seg = NULL;
+
+    if (!eth_parse_l3l4(f, len, &l3, &ipver, &l4, &proto) || proto != 6) {
+        eth_fix_checksums(f, len);
+        eth_tx_sink(s, f, len, tag);
+        return;
+    }
+    hlen = l4 + ((f[l4 + 12] >> 4) * 4);
+    mss = lduw_be_p(f + l4 + 16);
+    if (hlen >= len || mss == 0) {
+        eth_fix_checksums(f, len);
+        eth_tx_sink(s, f, len, tag);
+        return;
+    }
+    payload = len - hlen;
+    seq = ldl_be_p(f + l4 + 4);
+    flags = f[l4 + 13];
+    ipid = ipver == 4 ? lduw_be_p(f + l3 + 4) : 0;
+    seg = g_malloc(hlen + mss);
+
+    for (off = 0; off < payload; off += mss) {
+        size_t n = MIN(mss, payload - off);
+        bool last = off + n >= payload;
+
+        memcpy(seg, f, hlen);
+        memcpy(seg + hlen, f + hlen + off, n);
+        if (ipver == 4) {
+            stw_be_p(seg + l3 + 2, hlen - l3 + n);
+            stw_be_p(seg + l3 + 4, ipid++);
+        } else {
+            stw_be_p(seg + l3 + 4, hlen - l3 - 40 + n);
+        }
+        stl_be_p(seg + l4 + 4, seq + off);
+        seg[l4 + 13] = flags;
+        if (!last) {
+            seg[l4 + 13] &= ~(0x01 | 0x08);
+        }
+        if (off) {
+            seg[l4 + 13] &= ~0x80;
+        }
+        eth_fix_checksums(seg, hlen + n);
+        eth_tx_sink(s, seg, hlen + n, tag);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* QDMA                                                                */
+
+static void airoha_qdma_update_irq(AirohaQdmaState *q)
+{
+    int b, i;
+
+    for (b = 0; b < 4; b++) {
+        bool active = false;
+        int irq_index = q->id * 4 + b;
+
+        for (i = 0; i < 5; i++) {
+            uint32_t sts = q->regs[qdma_status_off(i) / 4];
+            uint32_t en = q->regs[qdma_enable_off(b, i) / 4];
+            if (sts & en) {
+                active = true;
+                break;
+            }
+        }
+        if (irq_index < AIROHA_ETH_NUM_IRQS && q->eth->irqs[irq_index]) {
+            qemu_set_irq(q->eth->irqs[irq_index], active);
+        }
+    }
+}
+
+static void airoha_qdma_reset(AirohaQdmaState *q)
+{
+    int i;
+
+    memset(q->regs, 0, sizeof(q->regs));
+    for (i = 0; i < AIROHA_ETH_NUM_TX_IRQ_QUEUES; i++) {
+        memset(&q->tx_irq[i], 0, sizeof(q->tx_irq[i]));
+    }
+    airoha_qdma_update_irq(q);
+}
+
+static void airoha_qdma_tx_complete(AirohaQdmaState *q, int qid,
+                                    uint32_t index)
+{
+    const int iq_id = 0;
+    AirohaQdmaIrqQueue *iq = &q->tx_irq[iq_id];
+    uint32_t base = q->regs[qdma_tx_irq_base_off(iq_id) / 4];
+    uint32_t cfg = q->regs[qdma_tx_irq_cfg_off(iq_id) / 4];
+    uint32_t depth = cfg & 0xfff;
+    uint32_t thr = (cfg >> 16) & 0xfff;
+    uint32_t entry;
+    uint32_t tmp;
+
+    if (!base) {
+        return;
+    }
+    if (!depth) {
+        depth = 2048;
+    }
+    if (thr == 0) {
+        thr = 1;
+    }
+
+    entry = ((uint32_t)(qid & 0x1f) << 16) | (index & 0xffff);
+    stl_le_p(&tmp, entry);
+    if (eth_dma_write(base + (iq->wr % depth) * 4, &tmp, 4) != MEMTX_OK) {
+        return;
+    }
+    iq->wr = (iq->wr + 1) % depth;
+    iq->pending++;
+    if (iq->pending > depth) {
+        iq->pending = depth;
+    }
+
+    if (iq->pending >= thr) {
+        q->regs[qdma_status_off(0) / 4] |= BIT(0); /* IRQ0_INT */
+    }
+}
+
+static void airoha_qdma_process_tx_ring(AirohaQdmaState *q, int qid)
+{
+    uint32_t base = q->regs[qdma_tx_ring_base_off(qid) / 4];
+    uint32_t cpu = q->regs[qdma_tx_ring_cpu_off(qid) / 4] & 0xffff;
+    uint32_t dma = q->regs[qdma_tx_ring_dma_off(qid) / 4] & 0xffff;
+    uint8_t *pkt;
+    size_t pkt_len = 0;
+    uint32_t frame_msg0 = 0;
+    bool in_frame = false, drop_frame = false;
+    int guard = 0;
+    bool completed = false;
+
+    if (!base) {
+        return;
+    }
+    dma %= AIROHA_ETH_TX_DESC_NUM;
+    cpu %= AIROHA_ETH_TX_DESC_NUM;
+
+    pkt = g_malloc(QDMA_MAX_TX_FRAME);
+
+    while (dma != cpu && guard++ < AIROHA_ETH_TX_DESC_NUM) {
+        uint32_t index = dma;
+        uint64_t desc_addr = (uint64_t)base + (uint64_t)index * QDMA_DESC_SIZE;
+        uint32_t dwords[QDMA_DESC_WORDS];
+        uint32_t ctrl, addr, msg0, len;
+        bool more;
+
+        if (eth_dma_read(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
+            break;
+        }
+        ctrl = ldl_le_p(&dwords[1]);
+        addr = ldl_le_p(&dwords[2]);
+        msg0 = ldl_le_p(&dwords[4]);
+        len = ctrl & QDMA_DESC_LEN_MASK;
+        more = !!(ctrl & QDMA_DESC_MORE);
+
+        if (!in_frame) {
+            pkt_len = 0;
+            frame_msg0 = msg0;
+            in_frame = true;
+            drop_frame = false;
+        }
+
+        if (len && !drop_frame) {
+            if (pkt_len + len > QDMA_MAX_TX_FRAME) {
+                drop_frame = true;
+            } else if (eth_dma_read(addr, pkt + pkt_len, len) != MEMTX_OK) {
+                drop_frame = true;
+            } else {
+                pkt_len += len;
+            }
+        }
+
+        /* Mark descriptor done and push a completion entry */
+        ctrl |= QDMA_DESC_DONE;
+        stl_le_p(&dwords[1], ctrl);
+        if (eth_dma_write(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
+            break;
+        }
+        airoha_qdma_tx_complete(q, qid, index);
+        completed = true;
+
+        dma = (index + 1) % AIROHA_ETH_TX_DESC_NUM;
+        if (!more) {
+            in_frame = false;
+            if (!drop_frame && pkt_len >= 14) {
+                uint16_t tag = (frame_msg0 >> QDMA_TXMSG_SP_TAG_SHIFT) &
+                               QDMA_TXMSG_SP_TAG_MASK;
+                bool tso = !!(frame_msg0 & QDMA_TXMSG_TSO);
+                bool csum = !!(frame_msg0 & (QDMA_TXMSG_ICO |
+                                             QDMA_TXMSG_UCO |
+                                             QDMA_TXMSG_TCO));
+                if (tso) {
+                    eth_tso_segment(q->eth, pkt, pkt_len, tag);
+                } else {
+                    if (csum) {
+                        eth_fix_checksums(pkt, pkt_len);
+                    }
+                    eth_tx_sink(q->eth, pkt, pkt_len, tag);
+                }
+            }
+        }
+    }
+
+    q->regs[qdma_tx_ring_dma_off(qid) / 4] =
+        (q->regs[qdma_tx_ring_dma_off(qid) / 4] & ~0xffff) | dma;
+    g_free(pkt);
+
+    if (completed) {
+        airoha_qdma_update_irq(q);
+    }
+}
+
+static uint64_t airoha_qdma_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AirohaQdmaState *q = opaque;
+
+    if (size != 4 || (addr & 3) || addr + 4 > QDMA_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-qdma%d: bad read @0x%" HWADDR_PRIx
+                      " size %u\n", q->id, addr, size);
+        return 0;
+    }
+
+    if (addr == qdma_tx_irq_status_off(0) ||
+        addr == qdma_tx_irq_status_off(1)) {
+        int id = (addr == qdma_tx_irq_status_off(1));
+        AirohaQdmaIrqQueue *iq = &q->tx_irq[id];
+        uint32_t cfg = q->regs[qdma_tx_irq_cfg_off(id) / 4];
+        uint32_t depth = cfg & 0xfff;
+        uint32_t rd = depth ? (iq->rd % depth) : iq->rd;
+
+        return ((iq->pending & 0xfff) << 16) | (rd & 0xfff);
+    }
+
+    if (addr == QDMA_REG_GLOBAL_CFG) {
+        return q->regs[addr / 4] &
+               ~(QDMA_GLOBAL_TX_BUSY | QDMA_GLOBAL_RX_BUSY);
+    }
+
+    if (addr == qdma_tx_irq_cfg_off(0) || addr == qdma_tx_irq_cfg_off(1) ||
+        addr == qdma_tx_irq_base_off(0) || addr == qdma_tx_irq_base_off(1)) {
+        return q->regs[addr / 4];
+    }
+
+    return q->regs[addr / 4];
+}
+
+static void airoha_qdma_tx_irq_clear(AirohaQdmaState *q, int id,
+                                     uint32_t value)
+{
+    AirohaQdmaIrqQueue *iq = &q->tx_irq[id];
+    uint32_t cfg = q->regs[qdma_tx_irq_cfg_off(id) / 4];
+    uint32_t depth = cfg & 0xfff;
+    uint32_t clear = value & 0xff;
+
+    if (!depth) {
+        depth = 2048;
+    }
+    if (clear > iq->pending) {
+        clear = iq->pending;
+    }
+    iq->rd = (iq->rd + clear) % depth;
+    iq->pending -= clear;
+    airoha_qdma_update_irq(q);
+}
+
+static void airoha_qdma_write(void *opaque, hwaddr addr,
+                              uint64_t value, unsigned size)
+{
+    AirohaQdmaState *q = opaque;
+    uint32_t v = value;
+
+    if (size != 4 || (addr & 3) || addr + 4 > QDMA_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-qdma%d: bad write @0x%" HWADDR_PRIx
+                      " size %u val 0x%" PRIx64 "\n",
+                      q->id, addr, size, value);
+        return;
+    }
+
+    if (addr == qdma_status_off(0) || addr == qdma_status_off(1) ||
+        addr == qdma_status_off(2) || addr == qdma_status_off(3) ||
+        addr == qdma_status_off(4)) {
+        q->regs[addr / 4] &= ~v;
+        airoha_qdma_update_irq(q);
+        return;
+    }
+
+    if (addr == qdma_tx_irq_clear_off(0) ||
+        addr == qdma_tx_irq_clear_off(1)) {
+        int id = (addr == qdma_tx_irq_clear_off(1));
+        airoha_qdma_tx_irq_clear(q, id, v);
+        return;
+    }
+
+    if (addr == QDMA_REG_GLOBAL_CFG) {
+        if (v & QDMA_GLOBAL_RESET) {
+            v &= ~QDMA_GLOBAL_RESET;
+            v |= QDMA_GLOBAL_RESET_DONE;
+        }
+        q->regs[addr / 4] = v;
+        return;
+    }
+
+    if (addr == QDMA_REG_LMGR_INIT_CFG) {
+        /* LMGR_INIT_START is self clearing */
+        q->regs[addr / 4] = v & ~BIT(31);
+        return;
+    }
+
+    if (addr >= 0x0100 && addr < 0x0b00) {
+        int qid = (addr - 0x0100) >> 5;
+        uint32_t reg = (addr - 0x0100) & 0x1f;
+        if (qid < AIROHA_ETH_NUM_TX_RINGS) {
+            if (reg == 0x08) { /* TX_CPU_IDX */
+                q->regs[addr / 4] = v;
+                airoha_qdma_process_tx_ring(q, qid);
+                return;
+            }
+        }
+    } else if (addr >= 0x0b00 && addr < 0x0f00) {
+        int qid = 8 + ((addr - 0x0b00) >> 5);
+        uint32_t reg = (addr - 0x0b00) & 0x1f;
+        if (qid < AIROHA_ETH_NUM_TX_RINGS) {
+            if (reg == 0x08) { /* TX_CPU_IDX */
+                q->regs[addr / 4] = v;
+                airoha_qdma_process_tx_ring(q, qid);
+                return;
+            }
+        }
+    }
+
+    q->regs[addr / 4] = v;
+
+    /* Enable-mask writes can change the IRQ output level. */
+    if (addr == qdma_enable_off(0, 0) || addr == qdma_enable_off(1, 0) ||
+        addr == qdma_enable_off(2, 0) || addr == qdma_enable_off(3, 0) ||
+        addr == qdma_enable_off(0, 1) || addr == qdma_enable_off(1, 1) ||
+        addr == qdma_enable_off(2, 1) || addr == qdma_enable_off(3, 1) ||
+        addr == qdma_enable_off(0, 2) || addr == qdma_enable_off(1, 2) ||
+        addr == qdma_enable_off(2, 2) || addr == qdma_enable_off(3, 2) ||
+        addr == qdma_enable_off(0, 3) || addr == qdma_enable_off(1, 3) ||
+        addr == qdma_enable_off(2, 3) || addr == qdma_enable_off(3, 3) ||
+        addr == qdma_enable_off(0, 4) || addr == qdma_enable_off(1, 4) ||
+        addr == qdma_enable_off(2, 4) || addr == qdma_enable_off(3, 4)) {
+        airoha_qdma_update_irq(q);
+    }
+}
+
+static const MemoryRegionOps airoha_qdma_ops = {
+    .read = airoha_qdma_read,
+    .write = airoha_qdma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/* ------------------------------------------------------------------ */
+/* RX delivery from switch to QDMA0 ring 1                             */
+
+void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
+                              size_t len)
+{
+    AirohaQdmaState *q;
+    const int qid = QDMA_RX_RING_1;
+    uint32_t base, ndesc, cpu, dma, idx;
+    uint64_t desc_addr;
+    uint32_t dwords[QDMA_DESC_WORDS];
+    uint32_t ctrl, buf_addr, cap, new_ctrl, msg0, msg1;
+
+    if (!s || !len || len > 0xffff) {
+        return;
+    }
+    if (!s->gsw) {
+        return;
+    }
+    q = &s->qdma[0];
+
+    base = q->regs[qdma_rx_ring_base_off(qid) / 4];
+    ndesc = q->regs[qdma_rx_ring_size_off(qid) / 4] & 0xffff;
+    cpu = q->regs[qdma_rx_ring_cpu_off(qid) / 4] & 0xffff;
+    dma = q->regs[qdma_rx_ring_dma_off(qid) / 4] & 0xffff;
+    if (!base || ndesc < 2) {
+        return;
+    }
+    cpu %= ndesc;
+    dma %= ndesc;
+    if (cpu == dma) {
+        return;
+    }
+
+    idx = dma;
+    desc_addr = (uint64_t)base + (uint64_t)idx * QDMA_DESC_SIZE;
+    if (eth_dma_read(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
+        return;
+    }
+    ctrl = ldl_le_p(&dwords[1]);
+    buf_addr = ldl_le_p(&dwords[2]);
+    cap = ctrl & QDMA_DESC_LEN_MASK;
+    if (len > cap) {
+        return;
+    }
+    if (eth_dma_write(buf_addr, buf, len) != MEMTX_OK) {
+        return;
+    }
+
+    new_ctrl = QDMA_DESC_DONE | (uint32_t)len;
+    stl_le_p(&dwords[1], new_ctrl);
+    /*
+     * SPTAG = 0xff forces the stack through the MTK DSA tag driver;
+     * SPORT 0x10..0x14 maps to GDM1 port index 0.
+     */
+    msg0 = (0xffu << QDMA_RXMSG_SPTAG_SHIFT);
+    stl_le_p(&dwords[4], msg0);
+    msg1 = (0x10u << 21) | (0x08u << 16) | 0xffffu;
+    stl_le_p(&dwords[5], msg1);
+    stl_le_p(&dwords[6], 0);
+    stl_le_p(&dwords[7], 0);
+
+    if (eth_dma_write(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
+        return;
+    }
+
+    dma = (idx + 1) % ndesc;
+    q->regs[qdma_rx_ring_dma_off(qid) / 4] =
+        (q->regs[qdma_rx_ring_dma_off(qid) / 4] & ~0xffff) | dma;
+
+    /* qid 1 done bit is bit 1 of status register 1 */
+    q->regs[qdma_status_off(1) / 4] |= BIT(qid);
+    airoha_qdma_update_irq(q);
+}
+
+/* ------------------------------------------------------------------ */
+/* FE register file                                                    */
+
+static void airoha_fe_reset(AirohaEthState *s)
+{
+    memset(s->fe_regs, 0, sizeof(s->fe_regs));
+}
+
+static uint64_t airoha_fe_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AirohaEthState *s = opaque;
+
+    if (size != 4 || (addr & 3) || addr + 4 > FE_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-eth: bad FE read @0x%" HWADDR_PRIx
+                      " size %u\n", addr, size);
+        return 0;
+    }
+    return s->fe_regs[addr / 4];
+}
+
+static void airoha_fe_write(void *opaque, hwaddr addr,
+                            uint64_t value, unsigned size)
+{
+    AirohaEthState *s = opaque;
+    uint32_t v = value;
+
+    if (size != 4 || (addr & 3) || addr + 4 > FE_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-eth: bad FE write @0x%" HWADDR_PRIx
+                      " size %u val 0x%" PRIx64 "\n",
+                      addr, size, value);
+        return;
+    }
+
+    if (addr == FE_REG_MC_VLAN_CFG) {
+        /* command completes immediately */
+        s->fe_regs[addr / 4] = v | BIT(31);
+        return;
+    }
+    if (addr == FE_REG_PPE1_RAM_CTRL || addr == FE_REG_PPE2_RAM_CTRL) {
+        if (v & BIT(0)) { /* update request */
+            v |= BIT(31); /* ack done */
+        }
+        s->fe_regs[addr / 4] = v;
+        return;
+    }
+
+    s->fe_regs[addr / 4] = v;
+}
+
+static const MemoryRegionOps airoha_fe_ops = {
+    .read = airoha_fe_read,
+    .write = airoha_fe_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+        .unaligned = false,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/* ------------------------------------------------------------------ */
+/* Device                                                              */
+
+static void airoha_eth_reset_state(AirohaEthState *s)
+{
+    int i;
+
+    airoha_fe_reset(s);
+    for (i = 0; i < AIROHA_ETH_NUM_QDMA; i++) {
+        airoha_qdma_reset(&s->qdma[i]);
+    }
+}
+
+static void airoha_eth_reset(DeviceState *dev)
+{
+    airoha_eth_reset_state(AIROHA_ETH(dev));
+}
+
+static void airoha_eth_init(Object *obj)
+{
+    AirohaEthState *s = AIROHA_ETH(obj);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+    int i;
+
+    memory_region_init_io(&s->fe_iomem, obj, &airoha_fe_ops, s,
+                          TYPE_AIROHA_ETH ".fe", FE_MMIO_SIZE);
+    sysbus_init_mmio(sbd, &s->fe_iomem);
+
+    for (i = 0; i < AIROHA_ETH_NUM_QDMA; i++) {
+        AirohaQdmaState *q = &s->qdma[i];
+        char name[32];
+
+        q->eth = s;
+        q->id = i;
+        snprintf(name, sizeof(name), TYPE_AIROHA_ETH ".qdma%d", i);
+        memory_region_init_io(&q->iomem, obj, &airoha_qdma_ops, q,
+                              name, QDMA_MMIO_SIZE);
+        sysbus_init_mmio(sbd, &q->iomem);
+    }
+
+    for (i = 0; i < AIROHA_ETH_NUM_IRQS; i++) {
+        sysbus_init_irq(sbd, &s->irqs[i]);
+    }
+}
+
+static void airoha_eth_realize(DeviceState *dev, Error **errp)
+{
+    airoha_eth_reset_state(AIROHA_ETH(dev));
+}
+
+static void airoha_eth_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = airoha_eth_realize;
+    device_class_set_legacy_reset(dc, airoha_eth_reset);
+    dc->desc = "Airoha AN7581 Ethernet frame engine";
+}
+
+static const TypeInfo airoha_eth_types[] = {
+    {
+        .name           = TYPE_AIROHA_ETH,
+        .parent         = TYPE_SYS_BUS_DEVICE,
+        .instance_size  = sizeof(AirohaEthState),
+        .instance_init  = airoha_eth_init,
+        .class_init     = airoha_eth_class_init,
+    },
+};
+
+DEFINE_TYPES(airoha_eth_types)

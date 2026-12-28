@@ -11,6 +11,8 @@
 #include "qom/object.h"
 
 struct AirohaWdtState;
+struct AirohaEthState;
+struct AirohaGswState;
 struct SerialMM;
 
 #define TYPE_AIROHA_SYSCON "airoha-syscon"
@@ -38,6 +40,8 @@ struct AirohaSysconState {
     /* Optional links used by the SCU variant to apply resets. */
     struct AirohaSysconState *sysctrl;
     struct AirohaWdtState *watchdog;
+    struct AirohaEthState *eth;
+    struct AirohaGswState *gsw;
     struct SerialMM *uart;
 };
 
