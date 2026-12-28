@@ -19,8 +19,8 @@
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaAn7581State, AIROHA_AN7581)
 
 #define AIROHA_AN7581_NUM_CPUS      4
-/* Number of SPIs; the current OpenWrt an7581.dtsi uses up to SPI 170. */
-#define AIROHA_AN7581_NUM_IRQS      224
+/* Hardware reports 256 SPIs (the current OpenWrt dtsi uses up to SPI 170). */
+#define AIROHA_AN7581_NUM_IRQS      256
 #define AIROHA_AN7581_RAM_START     0x80000000ULL
 #define AIROHA_AN7581_RAM_SIZE_MAX  (8 * GiB)
 /* Reserved for ATF/BL31 on real hardware. */

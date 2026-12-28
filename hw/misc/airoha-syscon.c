@@ -34,6 +34,10 @@
 #define AIROHA_PBUS_CSR_SIZE     0x100
 #define AIROHA_SYSCTRL_SIZE      0xc0
 
+/* SCU default register values observed on AN7581 hardware */
+#define SCU_NP_SCU_PCIC             0x88
+#define SCU_NP_SCU_SSTR             0x9c
+
 /* chip SCU clock source/divider registers, see drivers/clk/clk-en7523.c */
 #define CHIP_SCU_GSW_CLK_DIV_SEL    0x1b4
 #define CHIP_SCU_EMI_CLK_DIV_SEL    0x1b8
@@ -80,6 +84,10 @@ static void airoha_syscon_reset(DeviceState *dev)
         break;
     }
     case AIROHA_SYSCON_SCU:
+        /* Values read back from real AN7581 hardware after reset/boot. */
+        airoha_syscon_set32(s, SCU_NP_SCU_PCIC, 0x37c18002);
+        airoha_syscon_set32(s, SCU_NP_SCU_SSTR, 0x00000301);
+        break;
     case AIROHA_SYSCON_PBUS_CSR:
     case AIROHA_SYSCON_SYSCTRL:
     default:

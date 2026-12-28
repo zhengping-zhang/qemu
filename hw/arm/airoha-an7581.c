@@ -104,12 +104,14 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
                                 AIROHA_AN7581_SYS_CNT_FRQ, &error_abort);
 
         /*
-         * Boot Linux at EL1 like the real platform does after ATF, with
-         * QEMU emulating PSCI via SMC (the an7581.dtsi psci method is "smc").
+         * The real platform enters Linux at EL2 (non-secure) with PSCI
+         * provided by ATF.  Emulate that exception level with QEMU's PSCI
+         * via SMC (the an7581.dtsi psci method is "smc"); keep EL3 off
+         * because we skip ATF for now.
          */
         if (object_property_find(OBJECT(&s->cpu[i]), "has_el2")) {
             object_property_set_bool(OBJECT(&s->cpu[i]), "has_el2",
-                                     false, &error_abort);
+                                     true, &error_abort);
         }
         if (object_property_find(OBJECT(&s->cpu[i]), "has_el3")) {
             object_property_set_bool(OBJECT(&s->cpu[i]), "has_el3",
