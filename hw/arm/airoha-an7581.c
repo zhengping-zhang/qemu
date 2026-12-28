@@ -220,6 +220,9 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->watchdog), 0, 0x1fbf0100);
+    /* Timer3/watchdog interrupt is GIC_SPI 25 (level-high). */
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->watchdog), 0,
+                       qdev_get_gpio_in(gicdev, 25));
 
     /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
     s->uart1 = serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
@@ -367,7 +370,14 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
             cpu_to_be32(0),
             cpu_to_be32(0x100),
         };
+        uint32_t irq[3] = {
+            cpu_to_be32(0),  /* GIC_SPI */
+            cpu_to_be32(25),
+            cpu_to_be32(4),  /* IRQ_TYPE_LEVEL_HIGH */
+        };
+
         fdt_setprop(fdt, cpu, "reg", reg, sizeof(reg));
+        fdt_setprop(fdt, cpu, "interrupts", irq, sizeof(irq));
     }
 
     chosen = fdt_path_offset(fdt, "/chosen");

@@ -86,6 +86,13 @@ static uint64_t airoha_wdt_ticks_to_ns(AirohaWdtState *s, uint64_t ticks)
     return muldiv64(ticks, NANOSECONDS_PER_SECOND, (uint32_t)freq);
 }
 
+static void airoha_wdt_update_irq(AirohaWdtState *s)
+{
+    if (s->irq) {
+        qemu_set_irq(s->irq, !!(s->ctrl & TIMER3_INT));
+    }
+}
+
 static void airoha_wdt_stop_timers(AirohaWdtState *s)
 {
     if (s->timer) {
@@ -188,6 +195,7 @@ static void airoha_wdt_expired(void *opaque)
     } else {
         /* Normal Timer3 zero event sets the W1C status bit. */
         s->ctrl |= TIMER3_INT;
+        airoha_wdt_update_irq(s);
     }
 }
 
@@ -197,6 +205,7 @@ static void airoha_wdt_threshold_expired(void *opaque)
 
     if ((s->ctrl & TIMER3_ENABLE) && (s->ctrl & WDT_ENABLE)) {
         s->ctrl |= TIMER3_INT;
+        airoha_wdt_update_irq(s);
     }
 }
 
@@ -211,6 +220,7 @@ static void airoha_wdt_reset(DeviceState *dev)
     s->threshold = 0;
     s->reload = 0;
     s->start_ns = 0;
+    airoha_wdt_update_irq(s);
 }
 
 static uint64_t airoha_wdt_read(void *opaque, hwaddr addr, unsigned size)
@@ -257,6 +267,7 @@ static void airoha_wdt_write(void *opaque, hwaddr addr,
         new = (w & ~TIMER_INT_BITS) |
               (old & TIMER_INT_BITS & ~w);
         s->ctrl = new;
+        airoha_wdt_update_irq(s);
 
         if (!(new & TIMER3_ENABLE)) {
             airoha_wdt_stop_timers(s);
@@ -320,6 +331,7 @@ static void airoha_wdt_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->iomem, OBJECT(s), &airoha_wdt_ops, s,
                           "airoha-wdt", AIROHA_WDT_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     airoha_wdt_reset(dev);
 }
 

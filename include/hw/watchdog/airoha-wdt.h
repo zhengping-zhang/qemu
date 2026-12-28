@@ -7,6 +7,7 @@
 #ifndef HW_WATCHDOG_AIROHA_WDT_H
 #define HW_WATCHDOG_AIROHA_WDT_H
 
+#include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
@@ -20,6 +21,7 @@ struct AirohaWdtState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    qemu_irq irq;
     QEMUTimer *timer;
     QEMUTimer *threshold_timer;
 
