@@ -622,6 +622,14 @@ config FSL_IMX7
     select UNIMP
     select USB_CHIPIDEA
 
+config AIROHA_AN7581
+    bool
+    default y
+    depends on TCG && AARCH64
+    select ARM_GIC
+    select SERIAL_MM
+    select UNIMP
+
 config FSL_IMX8MP
     bool
     imply I2C_DEVICES

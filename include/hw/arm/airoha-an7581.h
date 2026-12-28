@@ -1,0 +1,40 @@
+/*
+ * Airoha AN7581 / EN7581 SoC emulation
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_ARM_AIROHA_AN7581_H
+#define HW_ARM_AIROHA_AN7581_H
+
+#include "target/arm/cpu.h"
+#include "hw/intc/arm_gicv3_common.h"
+#include "hw/core/sysbus.h"
+#include "qom/object.h"
+#include "qemu/units.h"
+
+#define TYPE_AIROHA_AN7581 "airoha-an7581-soc"
+OBJECT_DECLARE_SIMPLE_TYPE(AirohaAn7581State, AIROHA_AN7581)
+
+#define AIROHA_AN7581_NUM_CPUS      4
+/* Number of SPIs; the current OpenWrt an7581.dtsi uses up to SPI 170. */
+#define AIROHA_AN7581_NUM_IRQS      224
+#define AIROHA_AN7581_RAM_START     0x80000000ULL
+#define AIROHA_AN7581_RAM_SIZE_MAX  (8 * GiB)
+/* Reserved for ATF/BL31 on real hardware. */
+#define AIROHA_AN7581_ATF_SIZE      (2 * MiB)
+#define AIROHA_AN7581_SYS_CNT_FRQ   25000000ULL
+
+#define AIROHA_AN7581_GICD_BASE     0x09000000ULL
+#define AIROHA_AN7581_GICR_BASE     0x09080000ULL
+#define AIROHA_AN7581_UART1_BASE    0x1fbf0000ULL
+#define AIROHA_AN7581_UART1_SPI     18
+
+struct AirohaAn7581State {
+    SysBusDevice parent_obj;
+
+    ARMCPU cpu[AIROHA_AN7581_NUM_CPUS];
+    GICv3State gic;
+};
+
+#endif /* HW_ARM_AIROHA_AN7581_H */

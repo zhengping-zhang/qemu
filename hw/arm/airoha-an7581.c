@@ -1,0 +1,369 @@
+/*
+ * Airoha AN7581 / EN7581 machine emulation
+ *
+ * Minimal M0 support: 4x Cortex-A53, GICv3, ARM generic timer,
+ * RAM at 0x80000000, UART1 (ns16550) and QEMU-emulated PSCI via SMC.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
+#include "hw/arm/airoha-an7581.h"
+#include "hw/arm/bsa.h"
+#include "hw/arm/boot.h"
+#include "hw/char/serial-mm.h"
+#include "hw/core/boards.h"
+#include "hw/core/cpu.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/misc/unimp.h"
+#include "qapi/error.h"
+#include "qemu/bswap.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qobject/qlist.h"
+#include "qom/object.h"
+#include <libfdt.h>
+
+#define TYPE_AIROHA_AN7581_MACHINE MACHINE_TYPE_NAME("airoha-an7581")
+OBJECT_DECLARE_SIMPLE_TYPE(AirohaAn7581MachineState, AIROHA_AN7581_MACHINE)
+
+struct AirohaAn7581MachineState {
+    MachineState parent_obj;
+
+    AirohaAn7581State soc;
+    struct arm_boot_info boot_info;
+};
+
+static const struct {
+    hwaddr base;
+    hwaddr size;
+    const char *name;
+} airoha_an7581_unimplemented[] = {
+    { 0x09040000, 0x2000, "airoha.gicc" },
+    { 0x09050000, 0x2000, "airoha.gich" },
+    { 0x09060000, 0x20000, "airoha.gicv" },
+    { 0x1e900000, 0x313000, "airoha.npu" },
+    { 0x1efbd000, 0xd5c, "airoha.thermal" },
+    { 0x1fa0e000, 0x1000, "airoha.mmc" },
+    { 0x1fa10000, 0x140, "airoha.snand" },
+    { 0x1fa20000, 0x388, "airoha.chip-scu" },
+    { 0x1faa1000, 0xc04, "airoha.trng" },
+    { 0x1fab0000, 0x3e00, "airoha.usb0" },
+    { 0x1fad0000, 0x3e00, "airoha.usb1" },
+    { 0x1fb00000, 0x970, "airoha.scu" },
+    { 0x1fb50000, 0x2600, "airoha.eth" },
+    { 0x1fb70000, 0x1000, "airoha.crypto" },
+    { 0x1fc00000, 0x1670, "airoha.pcie0" },
+    { 0x1fc20000, 0x1670, "airoha.pcie1" },
+    { 0x1fc40000, 0x1670, "airoha.pcie2" },
+    { 0x1fbe3400, 0xff, "airoha.pbus-csr" },
+    { 0x1fbf0100, 0x38, "airoha.wdt" },
+    { 0x1fbf0200, 0xc0, "airoha.sysctrl" },
+};
+
+static void airoha_an7581_init(Object *obj)
+{
+    AirohaAn7581State *s = AIROHA_AN7581(obj);
+
+    object_initialize_child(obj, "gic", &s->gic, gicv3_class_name());
+}
+
+static void airoha_an7581_realize(DeviceState *dev, Error **errp)
+{
+    AirohaAn7581State *s = AIROHA_AN7581(dev);
+    MachineState *ms = MACHINE(qdev_get_machine());
+    DeviceState *gicdev = DEVICE(&s->gic);
+    SysBusDevice *gicsbd = SYS_BUS_DEVICE(&s->gic);
+    const char *cpu_type = ms->cpu_type ?: ARM_CPU_TYPE_NAME("cortex-a53");
+    QList *redist_region_count;
+    int i;
+
+    if (ms->smp.cpus > AIROHA_AN7581_NUM_CPUS) {
+        error_setg(errp, "%s: Only %d CPUs are supported (%d requested)",
+                   TYPE_AIROHA_AN7581, AIROHA_AN7581_NUM_CPUS, ms->smp.cpus);
+        return;
+    }
+
+    for (i = 0; i < ms->smp.cpus; i++) {
+        g_autofree char *name = g_strdup_printf("cpu%d", i);
+
+        object_initialize_child(OBJECT(dev), name, &s->cpu[i], cpu_type);
+    }
+
+    /* CPUs */
+    for (i = 0; i < ms->smp.cpus; i++) {
+        if (ms->smp.cpus > 1 &&
+            object_property_find(OBJECT(&s->cpu[i]), "reset-cbar")) {
+            object_property_set_int(OBJECT(&s->cpu[i]), "reset-cbar",
+                                    AIROHA_AN7581_GICD_BASE, &error_abort);
+        }
+
+        object_property_set_int(OBJECT(&s->cpu[i]), "cntfrq",
+                                AIROHA_AN7581_SYS_CNT_FRQ, &error_abort);
+
+        /*
+         * Boot Linux at EL1 like the real platform does after ATF, with
+         * QEMU emulating PSCI via SMC (the an7581.dtsi psci method is "smc").
+         */
+        if (object_property_find(OBJECT(&s->cpu[i]), "has_el2")) {
+            object_property_set_bool(OBJECT(&s->cpu[i]), "has_el2",
+                                     false, &error_abort);
+        }
+        if (object_property_find(OBJECT(&s->cpu[i]), "has_el3")) {
+            object_property_set_bool(OBJECT(&s->cpu[i]), "has_el3",
+                                     false, &error_abort);
+        }
+
+        if (i) {
+            object_property_set_bool(OBJECT(&s->cpu[i]), "start-powered-off",
+                                     true, &error_abort);
+        }
+
+        if (!qdev_realize(DEVICE(&s->cpu[i]), NULL, errp)) {
+            return;
+        }
+    }
+
+    /* GICv3 */
+    qdev_prop_set_uint32(gicdev, "num-cpu", ms->smp.cpus);
+    qdev_prop_set_uint32(gicdev, "num-irq",
+                         AIROHA_AN7581_NUM_IRQS + GIC_INTERNAL);
+    redist_region_count = qlist_new();
+    qlist_append_int(redist_region_count, ms->smp.cpus);
+    qdev_prop_set_array(gicdev, "redist-region-count", redist_region_count);
+    object_property_set_link(OBJECT(&s->gic), "sysmem",
+                             OBJECT(get_system_memory()), &error_fatal);
+    if (!sysbus_realize(gicsbd, errp)) {
+        return;
+    }
+    sysbus_mmio_map(gicsbd, 0, AIROHA_AN7581_GICD_BASE);
+    sysbus_mmio_map(gicsbd, 1, AIROHA_AN7581_GICR_BASE);
+
+    /*
+     * Wire the generic timer, GICv3 maintenance and PMU interrupts from
+     * each CPU to the GIC PPIs, and the GIC outputs to the CPUs.
+     */
+    for (i = 0; i < ms->smp.cpus; i++) {
+        DeviceState *cpudev = DEVICE(&s->cpu[i]);
+        int intidbase = AIROHA_AN7581_NUM_IRQS + i * GIC_INTERNAL;
+        qemu_irq irq;
+        static const int timer_irqs[] = {
+            [GTIMER_PHYS] = ARCH_TIMER_NS_EL1_IRQ,
+            [GTIMER_VIRT] = ARCH_TIMER_VIRT_IRQ,
+            [GTIMER_HYP]  = ARCH_TIMER_NS_EL2_IRQ,
+            [GTIMER_SEC]  = ARCH_TIMER_S_EL1_IRQ,
+        };
+
+        for (int j = 0; j < ARRAY_SIZE(timer_irqs); j++) {
+            irq = qdev_get_gpio_in(gicdev, intidbase + timer_irqs[j]);
+            qdev_connect_gpio_out(cpudev, j, irq);
+        }
+
+        irq = qdev_get_gpio_in(gicdev, intidbase + ARCH_GIC_MAINT_IRQ);
+        qdev_connect_gpio_out_named(cpudev, "gicv3-maintenance-interrupt",
+                                    0, irq);
+
+        irq = qdev_get_gpio_in(gicdev, intidbase + VIRTUAL_PMU_IRQ);
+        qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0, irq);
+
+        sysbus_connect_irq(gicsbd, i,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicsbd, i + ms->smp.cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        sysbus_connect_irq(gicsbd, i + 2 * ms->smp.cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VIRQ));
+        sysbus_connect_irq(gicsbd, i + 3 * ms->smp.cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
+    }
+
+    /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
+    serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
+                   qdev_get_gpio_in(gicdev, AIROHA_AN7581_UART1_SPI),
+                   115200, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+
+    /* Map the remaining known MMIO blocks as unimplemented for diagnostics. */
+    for (size_t j = 0; j < ARRAY_SIZE(airoha_an7581_unimplemented); j++) {
+        create_unimplemented_device(airoha_an7581_unimplemented[j].name,
+                                    airoha_an7581_unimplemented[j].base,
+                                    airoha_an7581_unimplemented[j].size);
+    }
+}
+
+static void airoha_an7581_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = airoha_an7581_realize;
+    dc->desc = "Airoha AN7581 SoC";
+}
+
+static void airoha_nop_nodes_by_compatible(void *fdt, const char *compatible)
+{
+    int offset = fdt_node_offset_by_compatible(fdt, -1, compatible);
+
+    while (offset >= 0) {
+        fdt_nop_node(fdt, offset);
+        offset = fdt_node_offset_by_compatible(fdt, offset, compatible);
+    }
+}
+
+static void airoha_nop_node_by_path(void *fdt, const char *path)
+{
+    int offset = fdt_path_offset(fdt, path);
+
+    if (offset >= 0) {
+        fdt_nop_node(fdt, offset);
+    }
+}
+
+/*
+ * Reduce the stock OpenWrt AN7581 DTB to the hardware modelled by M0.
+ * Everything not implemented yet is nop'ed out so Linux does not probe
+ * missing hardware; this will be relaxed as more devices are modelled.
+ */
+static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
+                                     void *fdt)
+{
+    static const char * const unmodelled_compat[] = {
+        "operating-points-v2",
+        "gpio-keys-polled",
+        "pwm-leds",
+        "gpio-leds",
+        "airoha,an7581-wm8960-sound",
+    };
+    static const char * const cpu_props_to_nop[] = {
+        "operating-points-v2",
+        "clocks",
+        "clock-names",
+        "power-domains",
+        "power-domain-names",
+        "cpu-idle-states",
+    };
+    uint64_t usable_start = AIROHA_AN7581_RAM_START + AIROHA_AN7581_ATF_SIZE;
+    uint64_t usable_size = info->ram_size > AIROHA_AN7581_ATF_SIZE ?
+                           info->ram_size - AIROHA_AN7581_ATF_SIZE : 0;
+    uint32_t usable_cells[4];
+    int soc, chosen, cpu;
+    GArray *to_nop;
+
+    for (size_t i = 0; i < ARRAY_SIZE(unmodelled_compat); i++) {
+        airoha_nop_nodes_by_compatible(fdt, unmodelled_compat[i]);
+    }
+
+    airoha_nop_node_by_path(fdt, "/cpufreq");
+    airoha_nop_node_by_path(fdt, "/thermal-zones");
+    airoha_nop_node_by_path(fdt, "/reserved-memory");
+    airoha_nop_node_by_path(fdt, "/sound");
+
+    /*
+     * Keep only the GIC and UART1 in /soc for M0.  Collect offsets first
+     * because nop'ing a node changes the tree layout.
+     */
+    soc = fdt_path_offset(fdt, "/soc");
+    if (soc >= 0) {
+        int child;
+
+        to_nop = g_array_new(FALSE, FALSE, sizeof(int));
+        for (child = fdt_first_subnode(fdt, soc); child >= 0;
+             child = fdt_next_subnode(fdt, child)) {
+            if (fdt_node_check_compatible(fdt, child, "arm,gic-v3") == 0 ||
+                fdt_node_check_compatible(fdt, child, "ns16550") == 0) {
+                continue;
+            }
+            g_array_append_val(to_nop, child);
+        }
+        for (guint i = 0; i < to_nop->len; i++) {
+            fdt_nop_node(fdt, g_array_index(to_nop, int, i));
+        }
+        g_array_free(to_nop, TRUE);
+    }
+
+    /* Remove references to the clock/power-domain/OPP providers removed above. */
+    cpu = fdt_node_offset_by_compatible(fdt, -1, "arm,cortex-a53");
+    while (cpu >= 0) {
+        for (size_t i = 0; i < ARRAY_SIZE(cpu_props_to_nop); i++) {
+            fdt_nop_property(fdt, cpu, cpu_props_to_nop[i]);
+        }
+        cpu = fdt_node_offset_by_compatible(fdt, cpu, "arm,cortex-a53");
+    }
+
+    /* Keep usable memory range consistent with the RAM size passed via -m. */
+    chosen = fdt_path_offset(fdt, "/chosen");
+    if (chosen >= 0) {
+        usable_cells[0] = cpu_to_be32(usable_start >> 32);
+        usable_cells[1] = cpu_to_be32(usable_start & 0xffffffff);
+        usable_cells[2] = cpu_to_be32(usable_size >> 32);
+        usable_cells[3] = cpu_to_be32(usable_size & 0xffffffff);
+        if (fdt_setprop(fdt, chosen, "linux,usable-memory-range",
+                        usable_cells, sizeof(usable_cells)) < 0) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "airoha-an7581: failed to update usable-memory-range\n");
+        }
+    }
+}
+
+static void airoha_an7581_machine_init(MachineState *machine)
+{
+    AirohaAn7581MachineState *s = AIROHA_AN7581_MACHINE(machine);
+
+    if (machine->ram_size <= AIROHA_AN7581_ATF_SIZE) {
+        error_report("RAM size must be larger than the 2MiB ATF reserved area");
+        exit(1);
+    }
+    if (machine->ram_size > AIROHA_AN7581_RAM_SIZE_MAX) {
+        error_report("RAM size " RAM_ADDR_FMT " above max supported (%08" PRIx64 ")",
+                     machine->ram_size, AIROHA_AN7581_RAM_SIZE_MAX);
+        exit(1);
+    }
+
+    s->boot_info = (struct arm_boot_info) {
+        .loader_start = AIROHA_AN7581_RAM_START,
+        .board_id = -1,
+        .ram_size = machine->ram_size,
+        .psci_conduit = QEMU_PSCI_CONDUIT_SMC,
+        .modify_dtb = airoha_an7581_modify_dtb,
+    };
+
+    object_initialize_child(OBJECT(machine), "soc", &s->soc,
+                            TYPE_AIROHA_AN7581);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(&s->soc), &error_fatal);
+
+    memory_region_add_subregion(get_system_memory(), AIROHA_AN7581_RAM_START,
+                                machine->ram);
+
+    arm_load_kernel(&s->soc.cpu[0], machine, &s->boot_info);
+}
+
+static void airoha_an7581_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Airoha AN7581 Evaluation Board (M0 emulation)";
+    mc->init = airoha_an7581_machine_init;
+    mc->default_cpus = AIROHA_AN7581_NUM_CPUS;
+    mc->min_cpus = 1;
+    mc->max_cpus = AIROHA_AN7581_NUM_CPUS;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
+    mc->default_ram_id = "airoha-an7581.ram";
+    mc->default_ram_size = 512 * MiB;
+}
+
+static const TypeInfo airoha_an7581_types[] = {
+    {
+        .name           = TYPE_AIROHA_AN7581,
+        .parent         = TYPE_SYS_BUS_DEVICE,
+        .instance_size  = sizeof(AirohaAn7581State),
+        .instance_init  = airoha_an7581_init,
+        .class_init     = airoha_an7581_class_init,
+    },
+    {
+        .name           = TYPE_AIROHA_AN7581_MACHINE,
+        .parent         = TYPE_MACHINE,
+        .instance_size  = sizeof(AirohaAn7581MachineState),
+        .class_init     = airoha_an7581_machine_class_init,
+    },
+};
+
+DEFINE_TYPES(airoha_an7581_types)
