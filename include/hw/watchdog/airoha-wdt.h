@@ -11,6 +11,8 @@
 #include "qemu/timer.h"
 #include "qom/object.h"
 
+struct AirohaSysconState;
+
 #define TYPE_AIROHA_WDT "airoha-wdt"
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaWdtState, AIROHA_WDT)
 
@@ -19,10 +21,15 @@ struct AirohaWdtState {
 
     MemoryRegion iomem;
     QEMUTimer *timer;
+    QEMUTimer *threshold_timer;
+
+    struct AirohaSysconState *scu;
+    struct AirohaSysconState *chip_scu;
 
     uint32_t ctrl;
     uint32_t load;
     uint32_t cur;
+    uint32_t threshold;
     uint32_t reload;
     int64_t start_ns;
 };

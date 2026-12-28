@@ -68,6 +68,11 @@ static void airoha_an7581_init(Object *obj)
     object_initialize_child(obj, "pbus-csr", &s->pbus_csr, TYPE_AIROHA_SYSCON);
     object_initialize_child(obj, "sysctrl", &s->sysctrl, TYPE_AIROHA_SYSCON);
     object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
+
+    s->scu.sysctrl = &s->sysctrl;
+    s->scu.watchdog = &s->watchdog;
+    s->watchdog.scu = &s->scu;
+    s->watchdog.chip_scu = &s->chip_scu;
 }
 
 static void airoha_an7581_realize(DeviceState *dev, Error **errp)
@@ -217,9 +222,11 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->watchdog), 0, 0x1fbf0100);
 
     /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
-    serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
-                   qdev_get_gpio_in(gicdev, AIROHA_AN7581_UART1_SPI),
-                   115200, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+    s->uart1 = serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
+                              qdev_get_gpio_in(gicdev,
+                                               AIROHA_AN7581_UART1_SPI),
+                              115200, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+    s->scu.uart = s->uart1;
 
     /* Map the remaining known MMIO blocks as unimplemented for diagnostics. */
     for (size_t j = 0; j < ARRAY_SIZE(airoha_an7581_unimplemented); j++) {
@@ -347,6 +354,22 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
     }
 
     /* Keep usable memory range consistent with the RAM size passed via -m. */
+    /*
+     * The watchdog block's hardware window is 0x100 bytes, but the stock
+     * OpenWrt DTS describes only 0x38 while the driver accesses offset
+     * 0x38 (RLDWDOG).  Widen the reg property for the QEMU guest.
+     */
+    cpu = fdt_node_offset_by_compatible(fdt, -1, "airoha,en7581-wdt");
+    if (cpu >= 0) {
+        uint32_t reg[4] = {
+            cpu_to_be32(0),
+            cpu_to_be32(0x1fbf0100),
+            cpu_to_be32(0),
+            cpu_to_be32(0x100),
+        };
+        fdt_setprop(fdt, cpu, "reg", reg, sizeof(reg));
+    }
+
     chosen = fdt_path_offset(fdt, "/chosen");
     if (chosen >= 0) {
         usable_cells[0] = cpu_to_be32(usable_start >> 32);

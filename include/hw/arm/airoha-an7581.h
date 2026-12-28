@@ -15,6 +15,8 @@
 #include "qom/object.h"
 #include "qemu/units.h"
 
+struct SerialMM;
+
 #define TYPE_AIROHA_AN7581 "airoha-an7581-soc"
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaAn7581State, AIROHA_AN7581)
 
@@ -42,6 +44,7 @@ struct AirohaAn7581State {
     AirohaSysconState pbus_csr;
     AirohaSysconState sysctrl;
     AirohaWdtState watchdog;
+    struct SerialMM *uart1;
 };
 
 #endif /* HW_ARM_AIROHA_AN7581_H */

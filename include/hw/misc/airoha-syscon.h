@@ -10,6 +10,9 @@
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 
+struct AirohaWdtState;
+struct SerialMM;
+
 #define TYPE_AIROHA_SYSCON "airoha-syscon"
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaSysconState, AIROHA_SYSCON)
 
@@ -31,6 +34,14 @@ struct AirohaSysconState {
     uint32_t variant;
     uint32_t size;
     uint8_t *regs;
+
+    /* Optional links used by the SCU variant to apply resets. */
+    struct AirohaSysconState *sysctrl;
+    struct AirohaWdtState *watchdog;
+    struct SerialMM *uart;
 };
+
+void airoha_syscon_update_bits(AirohaSysconState *s, hwaddr offset,
+                               uint32_t mask, uint32_t value);
 
 #endif /* HW_MISC_AIROHA_SYSCON_H */

@@ -4,24 +4,26 @@
  * The AN7581 exposes several register files that Linux accesses through
  * syscon/regmap:
  *
- *  - SCU (0x1fb00000): clock gates, reset control and PCIe control bits
- *  - chip SCU (0x1fa20000): clock source/divider registers and pinctrl
- *    mux/pull/drive configuration
+ *  - SCU (0x1fb00000): clock gates, reset control, PCIe control bits,
+ *    PMC reset-cause status
+ *  - chip SCU (0x1fa20000): clock source/divider registers, clock gating,
+ *    and pinctrl mux/pull/drive configuration
  *  - pbus CSR (0x1fbe3400)
  *  - system-controller (0x1fbf0200): GPIO data/direction/IRQ and PWM
  *    registers, used as the pinctrl parent syscon
  *
- * M1 only requires stable register semantics (writes are stored and read
- * back), plus sane clock divider values so Linux's clk-en7523 driver can
- * calculate non-zero rates (notably the 300MHz bus clock used by the
- * watchdog).  More hardware-accurate reset values can be filled in from
- * the TRM later.
+ * Register reset values follow the AN7581 Internal Programming Guide
+ * (v0.2) unless noted otherwise.  A few reset-cause/RO semantics are
+ * modelled explicitly, and asserting RSTCTRL1 bits resets the
+ * corresponding modelled device.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "hw/misc/airoha-syscon.h"
+#include "hw/watchdog/airoha-wdt.h"
+#include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
@@ -34,18 +36,59 @@
 #define AIROHA_PBUS_CSR_SIZE     0x100
 #define AIROHA_SYSCTRL_SIZE      0xc0
 
-/* SCU default register values observed on AN7581 hardware */
-#define SCU_NP_SCU_PCIC             0x88
-#define SCU_NP_SCU_SSTR             0x9c
+/* SCU registers */
+#define SCU_PMC                  0x80
+#define SCU_NP_SCU_PCIC          0x88
+#define SCU_NP_SCU_SSTR          0x9c
+#define SCU_RST_CTRL2            0x830
+#define SCU_RST_CTRL1            0x834
 
-/* chip SCU clock source/divider registers, see drivers/clk/clk-en7523.c */
-#define CHIP_SCU_GSW_CLK_DIV_SEL    0x1b4
-#define CHIP_SCU_EMI_CLK_DIV_SEL    0x1b8
-#define CHIP_SCU_BUS_CLK_DIV_SEL    0x1bc
-#define CHIP_SCU_SPI_CLK_DIV_SEL    0x1c4
-#define CHIP_SCU_SPI_CLK_FREQ_SEL   0x1c8
-#define CHIP_SCU_NPU_CLK_DIV_SEL    0x1fc
-#define CHIP_SCU_CRYPTO_CLKSRC2     0x20c
+#define SCU_PMC_WDOG_RST         BIT(31)
+#define SCU_PMC_SYS_SW_RST       BIT(30)
+#define SCU_PMC_W1C_BITS         (SCU_PMC_WDOG_RST | SCU_PMC_SYS_SW_RST)
+
+/* RSTCTRL1 bits for modelled devices */
+#define SCU_RST1_TIMER           BIT(8)
+#define SCU_RST1_UART            BIT(12)
+#define SCU_RST1_GPIO            BIT(13)
+
+/* chip SCU clock source/divider and gating registers */
+#define CHIP_SCU_GSW_CLK_DIV_SEL     0x1b4
+#define CHIP_SCU_EMI_CLK_DIV_SEL     0x1b8
+#define CHIP_SCU_BUS_CLK_DIV_SEL     0x1bc
+#define CHIP_SCU_SPI_CLK_DIV_SEL     0x1c4
+#define CHIP_SCU_SPI_CLK_FREQ_SEL    0x1c8
+#define CHIP_SCU_NPU_CLK_DIV_SEL     0x1fc
+#define CHIP_SCU_CRYPTO_CLKSRC2      0x20c
+
+#define CHIP_SCU_CLK_GATE_CPU        0x1e0
+#define CHIP_SCU_CLK_GATE_BUS        0x1e4
+#define CHIP_SCU_CLK_GATE_BUS1       0x1e8
+#define CHIP_SCU_CLK_GATE_PERIPH     0x1ec
+#define CHIP_SCU_CLK_GATE_PERIPH1    0x200
+#define CHIP_SCU_CLK_GATE_PERIPH2    0x204
+
+/* chip SCU pinctrl configuration registers */
+#define CHIP_SCU_I2C_SDA_E2          0x1c
+#define CHIP_SCU_I2C_SDA_E4          0x20
+#define CHIP_SCU_GPIO_L_E2           0x24
+#define CHIP_SCU_GPIO_L_E4           0x28
+#define CHIP_SCU_GPIO_H_E2           0x2c
+#define CHIP_SCU_GPIO_H_E4           0x30
+#define CHIP_SCU_RGMII0_TXCTL_E2     0x34
+#define CHIP_SCU_I2C_SDA_PU          0x44
+#define CHIP_SCU_LAN_LED0_MAPPING    0x27c
+#define CHIP_SCU_LAN_LED1_MAPPING    0x280
+
+/* system-controller / GPIO registers */
+#define SYSCTRL_GPIO_CTRL0           0x00
+#define SYSCTRL_GPIO_CTRL1           0x20
+#define SYSCTRL_GPIO_CTRL2           0x60
+#define SYSCTRL_GPIO_CTRL3           0x64
+#define SYSCTRL_GPIO_DATA0           0x04
+#define SYSCTRL_GPIO_DATA1           0x70
+#define SYSCTRL_GPIO_INT0            0x08
+#define SYSCTRL_GPIO_INT1            0x7c
 
 static void airoha_syscon_set32(AirohaSysconState *s, hwaddr offset,
                                 uint32_t value)
@@ -55,44 +98,114 @@ static void airoha_syscon_set32(AirohaSysconState *s, hwaddr offset,
     }
 }
 
+void airoha_syscon_update_bits(AirohaSysconState *s, hwaddr offset,
+                               uint32_t mask, uint32_t value)
+{
+    uint32_t old;
+
+    if (offset + sizeof(uint32_t) > s->size) {
+        return;
+    }
+    old = ldl_le_p(s->regs + offset);
+    stl_le_p(s->regs + offset, (old & ~mask) | (value & mask));
+}
+
 static void airoha_syscon_reset(DeviceState *dev)
 {
     AirohaSysconState *s = AIROHA_SYSCON(dev);
+    bool wdog_reset = false;
+
+    /*
+     * PMC bit31 records the previous watchdog reset and is W1C, so keep it
+     * across a system reset like the hardware reset-cause latch does.
+     */
+    if (s->variant == AIROHA_SYSCON_SCU && s->regs &&
+        SCU_PMC + sizeof(uint32_t) <= s->size) {
+        wdog_reset = ldl_le_p(s->regs + SCU_PMC) & SCU_PMC_WDOG_RST;
+    }
 
     memset(s->regs, 0, s->size);
 
     switch (s->variant) {
-    case AIROHA_SYSCON_CHIP_SCU: {
+    case AIROHA_SYSCON_CHIP_SCU:
         /*
-         * Default clock configuration chosen to produce sensible rates:
-         *   GSW    = 500MHz
+         * Programming Guide v0.2 reset values:
+         *   GSW    = 400MHz
          *   EMI    = 540MHz
          *   BUS    = 600MHz / 2 = 300MHz
-         *   SPI    = 400MHz / 8 = 50MHz
+         *   SPI    = 400MHz / 40 = 10MHz
          *   SLIC   = 100MHz / 20 = 5MHz
          *   NPU    = 800MHz
          *   crypto = 540MHz, eMMC = 200MHz, switch_mdc = 25MHz
-         * These are overwritten by Linux if it programs a divider.
          */
-        airoha_syscon_set32(s, CHIP_SCU_GSW_CLK_DIV_SEL, 0x00000100);
-        airoha_syscon_set32(s, CHIP_SCU_EMI_CLK_DIV_SEL, 0x00000000);
         airoha_syscon_set32(s, CHIP_SCU_BUS_CLK_DIV_SEL, 0x00000001);
-        airoha_syscon_set32(s, CHIP_SCU_SPI_CLK_DIV_SEL, 0x00000400);
-        airoha_syscon_set32(s, CHIP_SCU_SPI_CLK_FREQ_SEL, 0x00000000);
-        airoha_syscon_set32(s, CHIP_SCU_NPU_CLK_DIV_SEL, 0x00000000);
-        airoha_syscon_set32(s, CHIP_SCU_CRYPTO_CLKSRC2, 0x00000000);
+
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_CPU, 0x0000000f);
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_BUS, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_BUS1, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_PERIPH, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_PERIPH1, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_CLK_GATE_PERIPH2, 0xffffffff);
+
+        airoha_syscon_set32(s, CHIP_SCU_I2C_SDA_E2, 0x00007fff);
+        airoha_syscon_set32(s, CHIP_SCU_I2C_SDA_E4, 0x00007fff);
+        airoha_syscon_set32(s, CHIP_SCU_GPIO_L_E2, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_GPIO_L_E4, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_GPIO_H_E2, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_GPIO_H_E4, 0xffffffff);
+        airoha_syscon_set32(s, CHIP_SCU_RGMII0_TXCTL_E2, 0x00001fff);
+        airoha_syscon_set32(s, CHIP_SCU_I2C_SDA_PU, 0x000008fb);
+        airoha_syscon_set32(s, CHIP_SCU_LAN_LED0_MAPPING, 0x00043210);
+        airoha_syscon_set32(s, CHIP_SCU_LAN_LED1_MAPPING, 0x00043210);
         break;
-    }
     case AIROHA_SYSCON_SCU:
-        /* Values read back from real AN7581 hardware after reset/boot. */
-        airoha_syscon_set32(s, SCU_NP_SCU_PCIC, 0x37c18002);
-        airoha_syscon_set32(s, SCU_NP_SCU_SSTR, 0x00000301);
+        airoha_syscon_set32(s, SCU_PMC,
+                            0x00010000 |
+                            (wdog_reset ? SCU_PMC_WDOG_RST : 0));
+        airoha_syscon_set32(s, SCU_NP_SCU_PCIC, 0x13c08000);
+        airoha_syscon_set32(s, SCU_NP_SCU_SSTR, 0x00000009);
+        break;
+    case AIROHA_SYSCON_SYSCTRL:
+        /* GPIO8's 2-bit field resets to the documented (reserved) mode 3. */
+        airoha_syscon_set32(s, SYSCTRL_GPIO_CTRL0, 0x00030000);
         break;
     case AIROHA_SYSCON_PBUS_CSR:
-    case AIROHA_SYSCON_SYSCTRL:
     default:
         break;
     }
+}
+
+static uint32_t airoha_syscon_gpio_ctrl(AirohaSysconState *s, int pin)
+{
+    static const hwaddr ctrl_offsets[4] = {
+        SYSCTRL_GPIO_CTRL0, SYSCTRL_GPIO_CTRL1,
+        SYSCTRL_GPIO_CTRL2, SYSCTRL_GPIO_CTRL3,
+    };
+    uint32_t ctrl = ldl_le_p(s->regs + ctrl_offsets[pin / 16]);
+
+    return (ctrl >> (2 * (pin % 16))) & 0x3;
+}
+
+static uint32_t airoha_syscon_gpio_data_read(AirohaSysconState *s, bool bank1)
+{
+    hwaddr latch_off = bank1 ? SYSCTRL_GPIO_DATA1 : SYSCTRL_GPIO_DATA0;
+    uint32_t latch = ldl_le_p(s->regs + latch_off);
+    uint32_t data = 0;
+    int base = bank1 ? 32 : 0;
+
+    /*
+     * Output mode (CTRL field == 1) reads back the output latch; input or
+     * alternate mode reads the pad input level (no external drive modelled,
+     * so that level is 0).
+     */
+    for (int i = 0; i < 32; i++) {
+        int pin = base + i;
+
+        if (airoha_syscon_gpio_ctrl(s, pin) == 1 && (latch & BIT(i))) {
+            data |= BIT(i);
+        }
+    }
+    return data;
 }
 
 static uint64_t airoha_syscon_read(void *opaque, hwaddr addr, unsigned size)
@@ -107,10 +220,33 @@ static uint64_t airoha_syscon_read(void *opaque, hwaddr addr, unsigned size)
         return 0;
     }
 
+    if (s->variant == AIROHA_SYSCON_SYSCTRL && size == 4 &&
+        (addr == SYSCTRL_GPIO_DATA0 || addr == SYSCTRL_GPIO_DATA1)) {
+        return airoha_syscon_gpio_data_read(s,
+                                            addr == SYSCTRL_GPIO_DATA1);
+    }
+
     for (unsigned i = 0; i < size; i++) {
         value |= (uint64_t)s->regs[addr + i] << (8 * i);
     }
     return value;
+}
+
+static void airoha_syscon_apply_reset1(AirohaSysconState *s,
+                                       uint32_t old, uint32_t val)
+{
+    uint32_t asserted = val & ~old;
+
+    /* Reset bits are hold-in-reset: 1 asserts, 0 deasserts. */
+    if ((asserted & SCU_RST1_TIMER) && s->watchdog) {
+        device_cold_reset(DEVICE(s->watchdog));
+    }
+    if ((asserted & SCU_RST1_UART) && s->uart) {
+        device_cold_reset(DEVICE(s->uart));
+    }
+    if ((asserted & SCU_RST1_GPIO) && s->sysctrl) {
+        device_cold_reset(DEVICE(s->sysctrl));
+    }
 }
 
 static void airoha_syscon_write(void *opaque, hwaddr addr,
@@ -124,6 +260,55 @@ static void airoha_syscon_write(void *opaque, hwaddr addr,
                       " size %u value 0x%" PRIx64 "\n",
                       DEVICE(s)->canonical_path, addr, size, value);
         return;
+    }
+
+    if (size == 4 && (addr & 3) == 0) {
+        uint32_t w = (uint32_t)value;
+        uint32_t old;
+
+        if (s->variant == AIROHA_SYSCON_SCU) {
+            switch (addr) {
+            case SCU_PMC:
+                /* Reset cause bits are W1C. */
+                old = ldl_le_p(s->regs + addr);
+                w = (w & ~SCU_PMC_W1C_BITS) |
+                    (old & SCU_PMC_W1C_BITS & ~w);
+                stl_le_p(s->regs + addr, w);
+                return;
+            case SCU_NP_SCU_PCIC:
+                /* bit21 pcie_phy_p0_mode_sel is RO. */
+                old = ldl_le_p(s->regs + addr);
+                w = (w & ~BIT(21)) | (old & BIT(21));
+                stl_le_p(s->regs + addr, w);
+                return;
+            case SCU_NP_SCU_SSTR:
+                /* bit8 dying_gasp_sts and bit0 asic_fpga_mode are RO. */
+                old = ldl_le_p(s->regs + addr);
+                w = (w & ~(BIT(8) | BIT(0))) |
+                    (old & (BIT(8) | BIT(0)));
+                stl_le_p(s->regs + addr, w);
+                return;
+            case SCU_RST_CTRL2:
+                stl_le_p(s->regs + addr, w);
+                return;
+            case SCU_RST_CTRL1:
+                old = ldl_le_p(s->regs + addr);
+                stl_le_p(s->regs + addr, w);
+                airoha_syscon_apply_reset1(s, old, w);
+                return;
+            default:
+                break;
+            }
+        }
+
+        if (s->variant == AIROHA_SYSCON_SYSCTRL) {
+            if (addr == SYSCTRL_GPIO_INT0 || addr == SYSCTRL_GPIO_INT1) {
+                /* GPIOINT/GPIOINT1 are W1C status registers. */
+                old = ldl_le_p(s->regs + addr);
+                stl_le_p(s->regs + addr, old & ~w);
+                return;
+            }
+        }
     }
 
     for (unsigned i = 0; i < size; i++) {
