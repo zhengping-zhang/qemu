@@ -216,6 +216,9 @@ config AUX
     bool
     select I2C
 
+config AIROHA_SYSCON
+    bool
+
 config UNIMP
     bool
 

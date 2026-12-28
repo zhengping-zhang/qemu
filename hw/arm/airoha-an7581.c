@@ -48,19 +48,14 @@ static const struct {
     { 0x1efbd000, 0xd5c, "airoha.thermal" },
     { 0x1fa0e000, 0x1000, "airoha.mmc" },
     { 0x1fa10000, 0x140, "airoha.snand" },
-    { 0x1fa20000, 0x388, "airoha.chip-scu" },
     { 0x1faa1000, 0xc04, "airoha.trng" },
     { 0x1fab0000, 0x3e00, "airoha.usb0" },
     { 0x1fad0000, 0x3e00, "airoha.usb1" },
-    { 0x1fb00000, 0x970, "airoha.scu" },
     { 0x1fb50000, 0x2600, "airoha.eth" },
     { 0x1fb70000, 0x1000, "airoha.crypto" },
     { 0x1fc00000, 0x1670, "airoha.pcie0" },
     { 0x1fc20000, 0x1670, "airoha.pcie1" },
     { 0x1fc40000, 0x1670, "airoha.pcie2" },
-    { 0x1fbe3400, 0xff, "airoha.pbus-csr" },
-    { 0x1fbf0100, 0x38, "airoha.wdt" },
-    { 0x1fbf0200, 0xc0, "airoha.sysctrl" },
 };
 
 static void airoha_an7581_init(Object *obj)
@@ -68,6 +63,11 @@ static void airoha_an7581_init(Object *obj)
     AirohaAn7581State *s = AIROHA_AN7581(obj);
 
     object_initialize_child(obj, "gic", &s->gic, gicv3_class_name());
+    object_initialize_child(obj, "scu", &s->scu, TYPE_AIROHA_SYSCON);
+    object_initialize_child(obj, "chip-scu", &s->chip_scu, TYPE_AIROHA_SYSCON);
+    object_initialize_child(obj, "pbus-csr", &s->pbus_csr, TYPE_AIROHA_SYSCON);
+    object_initialize_child(obj, "sysctrl", &s->sysctrl, TYPE_AIROHA_SYSCON);
+    object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
 }
 
 static void airoha_an7581_realize(DeviceState *dev, Error **errp)
@@ -178,6 +178,42 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
                            qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
     }
 
+    /*
+     * M1 system control blocks: SCU (clock gate/reset), chip SCU
+     * (clock dividers + pinctrl mux/conf), pbus CSR, system-controller
+     * (GPIO/pinctrl/pwm register block) and the watchdog timer.
+     */
+    {
+        struct {
+            AirohaSysconState *sc;
+            uint32_t variant;
+            uint32_t size;
+            hwaddr addr;
+        } syscons[] = {
+            { &s->scu, AIROHA_SYSCON_SCU, 0x970, 0x1fb00000 },
+            { &s->chip_scu, AIROHA_SYSCON_CHIP_SCU, 0x388, 0x1fa20000 },
+            { &s->pbus_csr, AIROHA_SYSCON_PBUS_CSR, 0x100, 0x1fbe3400 },
+            { &s->sysctrl, AIROHA_SYSCON_SYSCTRL, 0xc0, 0x1fbf0200 },
+        };
+
+        for (size_t j = 0; j < ARRAY_SIZE(syscons); j++) {
+            qdev_prop_set_uint32(DEVICE(syscons[j].sc), "variant",
+                                 syscons[j].variant);
+            qdev_prop_set_uint32(DEVICE(syscons[j].sc), "size",
+                                 syscons[j].size);
+            if (!sysbus_realize(SYS_BUS_DEVICE(syscons[j].sc), errp)) {
+                return;
+            }
+            sysbus_mmio_map(SYS_BUS_DEVICE(syscons[j].sc), 0,
+                            syscons[j].addr);
+        }
+    }
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->watchdog), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->watchdog), 0, 0x1fbf0100);
+
     /* UART1: ns16550, 32-bit registers spaced 4 bytes, GIC SPI 18 */
     serial_mm_init(get_system_memory(), AIROHA_AN7581_UART1_BASE, 2,
                    qdev_get_gpio_in(gicdev, AIROHA_AN7581_UART1_SPI),
@@ -231,7 +267,17 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "gpio-keys-polled",
         "pwm-leds",
         "gpio-leds",
+        "airoha,en7581-pwm",
         "airoha,an7581-wm8960-sound",
+    };
+    static const char * const kept_soc_compat[] = {
+        "arm,gic-v3",
+        "ns16550",
+        "airoha,en7581-scu",
+        "airoha,en7581-chip-scu",
+        "airoha,en7581-pbus-csr",
+        "simple-mfd", /* system-controller: pinctrl/gpio/pwm parent */
+        "airoha,en7581-wdt",
     };
     static const char * const cpu_props_to_nop[] = {
         "operating-points-v2",
@@ -258,7 +304,8 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
     airoha_nop_node_by_path(fdt, "/sound");
 
     /*
-     * Keep only the GIC and UART1 in /soc for M0.  Collect offsets first
+     * Keep the M1 devices in /soc (GIC, UART1, SCU/chip SCU/pbus syscons,
+     * system-controller/pinctrl and watchdog).  Collect offsets first
      * because nop'ing a node changes the tree layout.
      */
     soc = fdt_path_offset(fdt, "/soc");
@@ -268,8 +315,16 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         to_nop = g_array_new(FALSE, FALSE, sizeof(int));
         for (child = fdt_first_subnode(fdt, soc); child >= 0;
              child = fdt_next_subnode(fdt, child)) {
-            if (fdt_node_check_compatible(fdt, child, "arm,gic-v3") == 0 ||
-                fdt_node_check_compatible(fdt, child, "ns16550") == 0) {
+            bool keep = false;
+
+            for (size_t j = 0; j < ARRAY_SIZE(kept_soc_compat); j++) {
+                if (fdt_node_check_compatible(fdt, child,
+                                              kept_soc_compat[j]) == 0) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (keep) {
                 continue;
             }
             g_array_append_val(to_nop, child);

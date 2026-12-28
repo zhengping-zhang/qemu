@@ -626,6 +626,8 @@ config AIROHA_AN7581
     bool
     default y
     depends on TCG && AARCH64
+    select AIROHA_SYSCON
+    select AIROHA_WDT
     select ARM_GIC
     select SERIAL_MM
     select UNIMP

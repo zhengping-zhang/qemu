@@ -1,0 +1,30 @@
+/*
+ * Airoha AN7581 / EN7581 watchdog timer
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_WATCHDOG_AIROHA_WDT_H
+#define HW_WATCHDOG_AIROHA_WDT_H
+
+#include "hw/core/sysbus.h"
+#include "qemu/timer.h"
+#include "qom/object.h"
+
+#define TYPE_AIROHA_WDT "airoha-wdt"
+OBJECT_DECLARE_SIMPLE_TYPE(AirohaWdtState, AIROHA_WDT)
+
+struct AirohaWdtState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    QEMUTimer *timer;
+
+    uint32_t ctrl;
+    uint32_t load;
+    uint32_t cur;
+    uint32_t reload;
+    int64_t start_ns;
+};
+
+#endif /* HW_WATCHDOG_AIROHA_WDT_H */

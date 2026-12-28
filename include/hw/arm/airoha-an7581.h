@@ -9,6 +9,8 @@
 
 #include "target/arm/cpu.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/misc/airoha-syscon.h"
+#include "hw/watchdog/airoha-wdt.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 #include "qemu/units.h"
@@ -35,6 +37,11 @@ struct AirohaAn7581State {
 
     ARMCPU cpu[AIROHA_AN7581_NUM_CPUS];
     GICv3State gic;
+    AirohaSysconState scu;
+    AirohaSysconState chip_scu;
+    AirohaSysconState pbus_csr;
+    AirohaSysconState sysctrl;
+    AirohaWdtState watchdog;
 };
 
 #endif /* HW_ARM_AIROHA_AN7581_H */
