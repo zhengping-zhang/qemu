@@ -10,9 +10,12 @@
 #include "target/arm/cpu.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/arm/airoha-pcie.h"
+#include "hw/i2c/airoha-i2c.h"
 #include "hw/misc/airoha-syscon.h"
 #include "hw/net/airoha-eth.h"
 #include "hw/net/airoha-gsw.h"
+#include "hw/sd/airoha-msdc.h"
+#include "hw/ssi/airoha-snfi.h"
 #include "hw/watchdog/airoha-wdt.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -37,6 +40,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AirohaAn7581State, AIROHA_AN7581)
 #define AIROHA_AN7581_UART1_BASE    0x1fbf0000ULL
 #define AIROHA_AN7581_UART1_SPI     18
 #define AIROHA_AN7581_NUM_PCIE      3
+#define AIROHA_AN7581_NUM_I2C       2
 
 struct AirohaAn7581State {
     SysBusDevice parent_obj;
@@ -52,6 +56,9 @@ struct AirohaAn7581State {
     AirohaGswState gsw;
     AirohaPciePhyState pcie_phy;
     AirohaPcieState pcie[AIROHA_AN7581_NUM_PCIE];
+    AirohaSnfiState snfi;
+    AirohaMsdcState msdc;
+    AirohaI2cState i2c[AIROHA_AN7581_NUM_I2C];
     struct SerialMM *uart1;
 };
 

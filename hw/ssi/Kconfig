@@ -41,3 +41,7 @@ config ALLWINNER_A10_SPI
 config IMX_SPI
     bool
     select SSI
+
+config AIROHA_SNFI
+    bool
+    select SSI

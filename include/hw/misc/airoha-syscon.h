@@ -13,6 +13,9 @@
 struct AirohaWdtState;
 struct AirohaEthState;
 struct AirohaGswState;
+struct AirohaSnfiState;
+struct AirohaMsdcState;
+struct AirohaI2cState;
 struct SerialMM;
 
 #define TYPE_AIROHA_SYSCON "airoha-syscon"
@@ -42,6 +45,9 @@ struct AirohaSysconState {
     struct AirohaWdtState *watchdog;
     struct AirohaEthState *eth;
     struct AirohaGswState *gsw;
+    struct AirohaSnfiState *snfi;
+    struct AirohaMsdcState *msdc;
+    struct AirohaI2cState *i2c[2];
     struct SerialMM *uart;
 };
 

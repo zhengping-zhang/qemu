@@ -22,8 +22,11 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/airoha-syscon.h"
+#include "hw/i2c/airoha-i2c.h"
 #include "hw/net/airoha-eth.h"
 #include "hw/net/airoha-gsw.h"
+#include "hw/sd/airoha-msdc.h"
+#include "hw/ssi/airoha-snfi.h"
 #include "hw/watchdog/airoha-wdt.h"
 #include "hw/char/serial-mm.h"
 #include "hw/core/qdev-properties.h"
@@ -55,8 +58,13 @@
 #define SCU_RST1_GPIO            BIT(13)
 #define SCU_RST1_FE_PDMA         BIT(1)
 #define SCU_RST1_FE_QDMA         BIT(2)
+#define SCU_RST1_I2C_MASTER      BIT(16)
+#define SCU_RST1_SFC             BIT(18)
 #define SCU_RST1_FE              BIT(21)
 #define SCU_RST1_GSW             BIT(23)
+
+/* RSTCTRL2 bits for modelled devices */
+#define SCU_RST2_EMMC            BIT(25)
 
 /* chip SCU clock source/divider and gating registers */
 #define CHIP_SCU_GSW_CLK_DIV_SEL     0x1b4
@@ -260,6 +268,26 @@ static void airoha_syscon_apply_reset1(AirohaSysconState *s,
     if ((asserted & SCU_RST1_GSW) && s->gsw) {
         device_cold_reset(DEVICE(s->gsw));
     }
+    if (asserted & SCU_RST1_I2C_MASTER) {
+        for (size_t i = 0; i < ARRAY_SIZE(s->i2c); i++) {
+            if (s->i2c[i]) {
+                device_cold_reset(DEVICE(s->i2c[i]));
+            }
+        }
+    }
+    if ((asserted & SCU_RST1_SFC) && s->snfi) {
+        device_cold_reset(DEVICE(s->snfi));
+    }
+}
+
+static void airoha_syscon_apply_reset2(AirohaSysconState *s,
+                                       uint32_t old, uint32_t val)
+{
+    uint32_t asserted = val & ~old;
+
+    if ((asserted & SCU_RST2_EMMC) && s->msdc) {
+        device_cold_reset(DEVICE(s->msdc));
+    }
 }
 
 static void airoha_syscon_write(void *opaque, hwaddr addr,
@@ -302,7 +330,9 @@ static void airoha_syscon_write(void *opaque, hwaddr addr,
                 stl_le_p(s->regs + addr, w);
                 return;
             case SCU_RST_CTRL2:
+                old = ldl_le_p(s->regs + addr);
                 stl_le_p(s->regs + addr, w);
+                airoha_syscon_apply_reset2(s, old, w);
                 return;
             case SCU_RST_CTRL1:
                 old = ldl_le_p(s->regs + addr);

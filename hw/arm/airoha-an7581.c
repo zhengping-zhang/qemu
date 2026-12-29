@@ -17,8 +17,14 @@
 #include "hw/core/boards.h"
 #include "hw/core/cpu.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/i2c/i2c.h"
 #include "hw/misc/unimp.h"
 #include "hw/net/mt7992_wifi.h"
+#include "hw/nvram/eeprom_at24c.h"
+#include "hw/sd/sd.h"
+#include "hw/ssi/spi-nand.h"
+#include "system/blockdev.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
@@ -35,6 +41,8 @@ struct AirohaAn7581MachineState {
 
     AirohaAn7581State soc;
     struct arm_boot_info boot_info;
+    bool i2c_eeprom;
+    bool has_emmc;
 };
 
 static const struct {
@@ -47,8 +55,6 @@ static const struct {
     { 0x09060000, 0x20000, "airoha.gicv" },
     { 0x1e900000, 0x313000, "airoha.npu" },
     { 0x1efbd000, 0xd5c, "airoha.thermal" },
-    { 0x1fa0e000, 0x1000, "airoha.mmc" },
-    { 0x1fa10000, 0x140, "airoha.snand" },
     { 0x1faa1000, 0xc04, "airoha.trng" },
     { 0x1fab0000, 0x3e00, "airoha.usb0" },
     { 0x1fad0000, 0x3e00, "airoha.usb1" },
@@ -67,6 +73,14 @@ static void airoha_an7581_init(Object *obj)
     object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
     object_initialize_child(obj, "eth", &s->eth, TYPE_AIROHA_ETH);
     object_initialize_child(obj, "gsw", &s->gsw, TYPE_AIROHA_GSW);
+    object_initialize_child(obj, "snfi", &s->snfi, TYPE_AIROHA_SNFI);
+    object_initialize_child(obj, "msdc", &s->msdc, TYPE_AIROHA_MSDC);
+    for (size_t i = 0; i < AIROHA_AN7581_NUM_I2C; i++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "i2c%zu", i);
+        object_initialize_child(obj, name, &s->i2c[i], TYPE_AIROHA_I2C);
+    }
     object_initialize_child(obj, "pcie-phy", &s->pcie_phy,
                             TYPE_AIROHA_PCIE_PHY);
     for (size_t i = 0; i < AIROHA_AN7581_NUM_PCIE; i++) {
@@ -85,6 +99,11 @@ static void airoha_an7581_init(Object *obj)
     s->gsw.eth = &s->eth;
     s->scu.eth = &s->eth;
     s->scu.gsw = &s->gsw;
+    s->scu.snfi = &s->snfi;
+    s->scu.msdc = &s->msdc;
+    for (size_t i = 0; i < AIROHA_AN7581_NUM_I2C; i++) {
+        s->scu.i2c[i] = &s->i2c[i];
+    }
     for (size_t i = 0; i < AIROHA_AN7581_NUM_PCIE; i++) {
         s->pcie[i].phy = &s->pcie_phy;
     }
@@ -239,6 +258,35 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->watchdog), 0,
                        qdev_get_gpio_in(gicdev, 25));
 
+    /* SNFI: SPI/SNAND FIFO block at 0x1fa10000, NFI block at 0x1fa11000 */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->snfi), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->snfi), 0, 0x1fa10000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->snfi), 1, 0x1fa11000);
+
+    /* MSDC0: 0x1fa0e000, GIC SPI 170, mt7622-compatible register layout */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->msdc), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->msdc), 0, 0x1fa0e000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->msdc), 0,
+                       qdev_get_gpio_in(gicdev, 170));
+
+    /* I2C0/I2C1: MT7621-style SM0 controller at 0x1fbf8000/0x1fbf8100 */
+    {
+        static const hwaddr i2c_bases[AIROHA_AN7581_NUM_I2C] = {
+            0x1fbf8000, 0x1fbf8100,
+        };
+
+        for (size_t j = 0; j < AIROHA_AN7581_NUM_I2C; j++) {
+            if (!sysbus_realize(SYS_BUS_DEVICE(&s->i2c[j]), errp)) {
+                return;
+            }
+            sysbus_mmio_map(SYS_BUS_DEVICE(&s->i2c[j]), 0, i2c_bases[j]);
+        }
+    }
+
     /* Frame engine + QDMA0/1 + GDM1 conduit */
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->eth), errp)) {
         return;
@@ -363,6 +411,29 @@ static void airoha_nop_node_by_path(void *fdt, const char *path)
     }
 }
 
+static void airoha_set_okay_by_path(void *fdt, const char *path)
+{
+    int offset = fdt_path_offset(fdt, path);
+
+    if (offset >= 0 && fdt_setprop_string(fdt, offset, "status", "okay") < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-an7581: failed to enable %s\n", path);
+    }
+}
+
+static void airoha_set_okay_by_compatible(void *fdt, const char *compatible)
+{
+    int offset = fdt_node_offset_by_compatible(fdt, -1, compatible);
+
+    while (offset >= 0) {
+        if (fdt_setprop_string(fdt, offset, "status", "okay") < 0) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "airoha-an7581: failed to enable %s\n", compatible);
+        }
+        offset = fdt_node_offset_by_compatible(fdt, offset, compatible);
+    }
+}
+
 /*
  * Reduce the stock OpenWrt AN7581 DTB to the hardware modelled by M0.
  * Everything not implemented yet is nop'ed out so Linux does not probe
@@ -378,6 +449,7 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "gpio-leds",
         "airoha,en7581-pwm",
         "airoha,an7581-wm8960-sound",
+        "wlf,wm8960",
     };
     static const char * const kept_soc_compat[] = {
         "arm,gic-v3",
@@ -391,6 +463,10 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "airoha,en7581-switch",
         "airoha,en7581-pcie",
         "airoha,en7581-pcie-phy",
+        "airoha,en7581-snand",
+        "airoha,an7581-i2c",
+        "fixed-clock", /* i2cclock inside /soc */
+        "mediatek,mt7622-mmc",
     };
     static const char * const cpu_props_to_nop[] = {
         "operating-points-v2",
@@ -400,6 +476,8 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "power-domain-names",
         "cpu-idle-states",
     };
+    AirohaAn7581MachineState *ms =
+        container_of(info, AirohaAn7581MachineState, boot_info);
     uint64_t usable_start = AIROHA_AN7581_RAM_START + AIROHA_AN7581_ATF_SIZE;
     uint64_t usable_size = info->ram_size > AIROHA_AN7581_ATF_SIZE ?
                            info->ram_size - AIROHA_AN7581_ATF_SIZE : 0;
@@ -417,9 +495,9 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
     airoha_nop_node_by_path(fdt, "/sound");
 
     /*
-     * Keep the M1 devices in /soc (GIC, UART1, SCU/chip SCU/pbus syscons,
-     * system-controller/pinctrl and watchdog).  Collect offsets first
-     * because nop'ing a node changes the tree layout.
+     * Keep the modelled devices in /soc (GIC, UART1, SCU/chip SCU/pbus
+     * syscons, system-controller/pinctrl, watchdog, SNFI, MSDC and I2C).
+     * Collect offsets first because nop'ing a node changes the tree layout.
      */
     soc = fdt_path_offset(fdt, "/soc");
     if (soc >= 0) {
@@ -446,6 +524,18 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
             fdt_nop_node(fdt, g_array_index(to_nop, int, i));
         }
         g_array_free(to_nop, TRUE);
+    }
+
+    /*
+     * The base multi-EVB DTS keeps these nodes disabled.  QEMU always has
+     * the SNFI controller/SPI-NAND flash and i2c0 (i2c1 remains disabled
+     * unless a custom DTB enables it); the eMMC node is enabled only when
+     * an IF_SD image is attached.
+     */
+    airoha_set_okay_by_compatible(fdt, "airoha,en7581-snand");
+    airoha_set_okay_by_path(fdt, "/soc/i2c0@1fbf8000");
+    if (ms->has_emmc) {
+        airoha_set_okay_by_compatible(fdt, "mediatek,mt7622-mmc");
     }
 
     /* Remove references to the clock/power-domain/OPP providers removed above. */
@@ -516,9 +606,23 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
     }
 }
 
+static bool airoha_machine_get_i2c_eeprom(Object *obj, Error **errp)
+{
+    return AIROHA_AN7581_MACHINE(obj)->i2c_eeprom;
+}
+
+static void airoha_machine_set_i2c_eeprom(Object *obj, bool value,
+                                          Error **errp)
+{
+    AIROHA_AN7581_MACHINE(obj)->i2c_eeprom = value;
+}
+
 static void airoha_an7581_machine_init(MachineState *machine)
 {
     AirohaAn7581MachineState *s = AIROHA_AN7581_MACHINE(machine);
+    DriveInfo *nand_di = drive_get(IF_MTD, 0, 0);
+    DriveInfo *emmc_di = drive_get(IF_SD, 0, 0);
+    DeviceState *nand, *card;
 
     if (machine->ram_size <= AIROHA_AN7581_ATF_SIZE) {
         error_report("RAM size must be larger than the 2MiB ATF reserved area");
@@ -538,12 +642,47 @@ static void airoha_an7581_machine_init(MachineState *machine)
         .modify_dtb = airoha_an7581_modify_dtb,
     };
 
+    s->has_emmc = emmc_di != NULL;
+
     object_initialize_child(OBJECT(machine), "soc", &s->soc,
                             TYPE_AIROHA_AN7581);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(&s->soc), &error_fatal);
 
     memory_region_add_subregion(get_system_memory(), AIROHA_AN7581_RAM_START,
                                 machine->ram);
+
+    /* Attach the SPI-NAND flash to the SNFI controller. */
+    nand = qdev_new(TYPE_SPI_NAND);
+    if (nand_di) {
+        qdev_prop_set_drive_err(nand, "drive",
+                                blk_by_legacy_dinfo(nand_di), &error_fatal);
+    }
+    qdev_realize_and_unref(nand,
+                           qdev_get_child_bus(DEVICE(&s->soc.snfi), "spi"),
+                           &error_fatal);
+    qdev_connect_gpio_out_named(DEVICE(&s->soc.snfi), "cs", 0,
+                                qdev_get_gpio_in_named(nand, SSI_GPIO_CS, 0));
+
+    /*
+     * Attach an eMMC card when -drive if=sd is given.  The raw image is
+     * laid out as boot0 + boot1 (4 MiB each) followed by the user area,
+     * matching the AN7581 eMMC images used by the router-emulator target.
+     */
+    if (emmc_di) {
+        card = qdev_new(TYPE_EMMC);
+        qdev_prop_set_uint64(card, "boot-partition-size", 4 * MiB);
+        qdev_prop_set_uint8(card, "boot-config", 1 << 3);
+        qdev_prop_set_drive_err(card, "drive",
+                                blk_by_legacy_dinfo(emmc_di), &error_fatal);
+        qdev_realize_and_unref(card,
+                               qdev_get_child_bus(DEVICE(&s->soc.msdc),
+                                                  "sd-bus"),
+                               &error_fatal);
+    }
+
+    if (s->i2c_eeprom) {
+        at24c_eeprom_init(s->soc.i2c[0].bus, 0x50, 256);
+    }
 
     arm_load_kernel(&s->soc.cpu[0], machine, &s->boot_info);
 }
@@ -560,6 +699,12 @@ static void airoha_an7581_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a53");
     mc->default_ram_id = "airoha-an7581.ram";
     mc->default_ram_size = 512 * MiB;
+
+    object_class_property_add_bool(oc, "i2c-eeprom",
+                                   airoha_machine_get_i2c_eeprom,
+                                   airoha_machine_set_i2c_eeprom);
+    object_class_property_set_description(oc, "i2c-eeprom",
+        "Attach a 256-byte AT24C02 EEPROM at address 0x50 on i2c0");
 }
 
 static const TypeInfo airoha_an7581_types[] = {
