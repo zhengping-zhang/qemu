@@ -71,6 +71,64 @@
 #define QDMA_RX_RING_1            1
 #define QDMA_MAX_TX_FRAME         65536
 
+/* GDM1 MIB counters (based on GDM1_BASE = 0x500). */
+#define GDM1_MIB_TX_OK_PKT_L      0x0604
+#define GDM1_MIB_TX_OK_PKT_H      0x0780
+#define GDM1_MIB_TX_OK_BYTE_L     0x060c
+#define GDM1_MIB_TX_OK_BYTE_H     0x0784
+#define GDM1_MIB_TX_ETH_BC        0x061c
+#define GDM1_MIB_TX_ETH_MC        0x0620
+#define GDM1_MIB_RX_OK_PKT_L      0x0648
+#define GDM1_MIB_RX_OK_PKT_H      0x0790
+#define GDM1_MIB_RX_OK_BYTE_L     0x065c
+#define GDM1_MIB_RX_OK_BYTE_H     0x0794
+#define GDM1_MIB_RX_ETH_BC        0x066c
+#define GDM1_MIB_RX_ETH_MC        0x0670
+
+static void airoha_eth_mib_add64(AirohaEthState *s, uint32_t lo_off,
+                                 uint32_t hi_off, uint64_t delta)
+{
+    uint64_t val = ((uint64_t)s->fe_regs[hi_off / 4] << 32) |
+                   s->fe_regs[lo_off / 4];
+
+    val += delta;
+    s->fe_regs[lo_off / 4] = (uint32_t)val;
+    s->fe_regs[hi_off / 4] = (uint32_t)(val >> 32);
+}
+
+static bool airoha_eth_is_broadcast(const uint8_t *buf)
+{
+    for (int i = 0; i < 6; i++) {
+        if (buf[i] != 0xff) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void airoha_eth_mib_count(AirohaEthState *s, bool tx,
+                                 const uint8_t *buf, size_t len)
+{
+    uint32_t pkt_lo = tx ? GDM1_MIB_TX_OK_PKT_L : GDM1_MIB_RX_OK_PKT_L;
+    uint32_t pkt_hi = tx ? GDM1_MIB_TX_OK_PKT_H : GDM1_MIB_RX_OK_PKT_H;
+    uint32_t byte_lo = tx ? GDM1_MIB_TX_OK_BYTE_L : GDM1_MIB_RX_OK_BYTE_L;
+    uint32_t byte_hi = tx ? GDM1_MIB_TX_OK_BYTE_H : GDM1_MIB_RX_OK_BYTE_H;
+
+    airoha_eth_mib_add64(s, pkt_lo, pkt_hi, 1);
+    airoha_eth_mib_add64(s, byte_lo, byte_hi, len);
+
+    if (len < 6) {
+        return;
+    }
+    if (airoha_eth_is_broadcast(buf)) {
+        uint32_t off = tx ? GDM1_MIB_TX_ETH_BC : GDM1_MIB_RX_ETH_BC;
+        s->fe_regs[off / 4]++;
+    } else if (buf[0] & 1) {
+        uint32_t off = tx ? GDM1_MIB_TX_ETH_MC : GDM1_MIB_RX_ETH_MC;
+        s->fe_regs[off / 4]++;
+    }
+}
+
 static inline uint32_t qdma_status_off(int idx)
 {
     switch (idx) {
@@ -255,6 +313,7 @@ static void eth_tx_sink(AirohaEthState *s, uint8_t *f, size_t len,
                         uint16_t tag)
 {
     if (s->gsw) {
+        airoha_eth_mib_count(s, true, f, len);
         airoha_gsw_tx_from_cpu(s->gsw, f, len, tag);
     }
 }
@@ -696,6 +755,8 @@ void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
     if (eth_dma_write(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
         return;
     }
+
+    airoha_eth_mib_count(s, false, buf, len);
 
     dma = (idx + 1) % ndesc;
     q->regs[qdma_rx_ring_dma_off(qid) / 4] =

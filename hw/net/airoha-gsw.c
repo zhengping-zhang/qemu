@@ -65,6 +65,22 @@
 #define SW_PMSR(p)          (0x3008 + (p) * 0x100)
 #define SW_CPORT_SPTAG_CFG  0x7c10
 
+/* Per-port MIB counters (mt7530 MT7530_PORT_MIB_COUNTER layout). */
+#define SW_MIB_BASE         0x4000
+#define SW_MIB_PORT_STRIDE  0x100
+#define SW_MIB_CCR          0x4fe0
+#define SW_MIB_TX_DROP      0x00
+#define SW_MIB_TX_UNICAST   0x08
+#define SW_MIB_TX_MULTICAST 0x0c
+#define SW_MIB_TX_BROADCAST 0x10
+#define SW_MIB_TX_BYTES     0x48
+#define SW_MIB_RX_DROP      0x60
+#define SW_MIB_RX_UNICAST   0x68
+#define SW_MIB_RX_MULTICAST 0x6c
+#define SW_MIB_RX_BROADCAST 0x70
+#define SW_MIB_RX_CRC_ERR   0x78
+#define SW_MIB_RX_BYTES     0xa8
+
 #define ANAR_ADV_MASK       0x0de1
 
 static bool gsw_port_link(AirohaGswState *s, int port)
@@ -524,7 +540,56 @@ static void gsw_vlan_cmd(AirohaGswState *s, uint32_t val)
 }
 
 /* ------------------------------------------------------------------ */
-/* Forwarding                                                          */
+/* Forwarding and MIB counters                                         */
+
+static void gsw_mib_add32(AirohaGswState *s, int port, hwaddr offset,
+                          uint32_t delta)
+{
+    hwaddr addr = SW_MIB_BASE + port * SW_MIB_PORT_STRIDE + offset;
+
+    s->regs[addr / 4] += delta;
+}
+
+static void gsw_mib_add64(AirohaGswState *s, int port, hwaddr offset,
+                          uint64_t delta)
+{
+    hwaddr addr = SW_MIB_BASE + port * SW_MIB_PORT_STRIDE + offset;
+    uint64_t val = ((uint64_t)s->regs[addr / 4 + 1] << 32) |
+                   s->regs[addr / 4];
+
+    val += delta;
+    s->regs[addr / 4] = (uint32_t)val;
+    s->regs[addr / 4 + 1] = (uint32_t)(val >> 32);
+}
+
+static bool gsw_is_broadcast(const uint8_t *buf)
+{
+    for (int i = 0; i < 6; i++) {
+        if (buf[i] != 0xff) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void gsw_mib_count(AirohaGswState *s, int port, bool tx,
+                          const uint8_t *buf, size_t len)
+{
+    hwaddr offset;
+
+    if (len < 6) {
+        return;
+    }
+    if (gsw_is_broadcast(buf)) {
+        offset = tx ? SW_MIB_TX_BROADCAST : SW_MIB_RX_BROADCAST;
+    } else if (buf[0] & 1) {
+        offset = tx ? SW_MIB_TX_MULTICAST : SW_MIB_RX_MULTICAST;
+    } else {
+        offset = tx ? SW_MIB_TX_UNICAST : SW_MIB_RX_UNICAST;
+    }
+    gsw_mib_add32(s, port, offset, 1);
+    gsw_mib_add64(s, port, tx ? SW_MIB_TX_BYTES : SW_MIB_RX_BYTES, len);
+}
 
 static void gsw_send_user(AirohaGswState *s, int port,
                           const uint8_t *buf, size_t len)
@@ -537,12 +602,15 @@ static void gsw_send_user(AirohaGswState *s, int port,
     }
     p = &s->ports[port - GSW_NIC_FIRST_PORT];
     if (!p->nic) {
+        gsw_mib_add32(s, port, SW_MIB_TX_DROP, 1);
         return;
     }
     nc = qemu_get_queue(p->nic);
     if (!nc->peer || nc->link_down) {
+        gsw_mib_add32(s, port, SW_MIB_TX_DROP, 1);
         return;
     }
+    gsw_mib_count(s, port, true, buf, len);
     qemu_send_packet(nc, buf, len);
 }
 
@@ -715,6 +783,9 @@ static void gsw_forward_from_user(AirohaGswState *s, int src,
 static void gsw_receive_user(AirohaGswState *s, int port,
                              const uint8_t *buf, size_t len)
 {
+    if (port >= GSW_NIC_FIRST_PORT && port <= GSW_NIC_LAST_PORT) {
+        gsw_mib_count(s, port, false, buf, len);
+    }
     gsw_forward_from_user(s, port, buf, len);
 }
 
@@ -869,6 +940,14 @@ static void gsw_mmio_write(void *opaque, hwaddr addr,
         } else {
             s->regs[addr / 4] = v;
         }
+        return;
+    case SW_MIB_CCR:
+        /* CCR_MIB_FLUSH without CCR_MIB_ENABLE clears the MIB counters. */
+        if (!(v & BIT(31))) {
+            memset(&s->regs[SW_MIB_BASE / 4], 0,
+                   GSW_NUM_PORTS * SW_MIB_PORT_STRIDE);
+        }
+        s->regs[addr / 4] = v;
         return;
     case 0x7ffc:
     case 0x781c:
