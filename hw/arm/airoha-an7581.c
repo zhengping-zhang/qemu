@@ -466,6 +466,7 @@ static void airoha_enable_gdm4(void *fdt)
 
         if (reg && len >= sizeof(uint32_t) &&
             ldl_be_p(reg) == 4 &&
+            fdt_getprop(fdt, offset, "phy-mode", NULL) &&
             fdt_setprop_string(fdt, offset, "status", "okay") < 0) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "airoha-an7581: failed to enable gdm4\n");
