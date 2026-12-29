@@ -43,6 +43,7 @@ typedef struct AirohaGswPhyState {
     unsigned mmd_next;
     uint16_t c45_dev;
     uint16_t c45_reg;
+    uint32_t cal_result;
 } AirohaGswPhyState;
 
 typedef struct AirohaGswFdbEntry {

@@ -103,11 +103,28 @@ static bool gsw_port_link(AirohaGswState *s, int port)
 /* ------------------------------------------------------------------ */
 /* Internal PHY model                                                  */
 
+#define GSW_PHY_MMD_VEND1       30
+#define GSW_PHY_AD_CAL_COMP     0x17a
+#define GSW_PHY_AD_CAL_CLK      0x17b
+#define GSW_PHY_AD_CALIN        0x17c
+#define GSW_PHY_DA_CALIN_FLAG   BIT(0)
+#define GSW_PHY_DA_CAL_CLK      BIT(0)
+#define GSW_PHY_AD_CAL_COMP_OUT BIT(8)
+
 static uint16_t gsw_phy_mmd_get(AirohaGswPhyState *p, uint16_t dev,
                                 uint16_t reg)
 {
     uint32_t addr = ((uint32_t)(dev & 0x1f) << 16) | reg;
     int i;
+
+    if ((dev & 0x1f) == GSW_PHY_MMD_VEND1) {
+        if (reg == GSW_PHY_AD_CAL_CLK) {
+            return GSW_PHY_DA_CAL_CLK;
+        }
+        if (reg == GSW_PHY_AD_CAL_COMP) {
+            return (p->cal_result & 1) ? GSW_PHY_AD_CAL_COMP_OUT : 0;
+        }
+    }
 
     for (i = 0; i < AIROHA_GSW_PHY_MMD_MAX; i++) {
         if (p->mmd[i].valid && p->mmd[i].addr == addr) {
@@ -122,6 +139,14 @@ static void gsw_phy_mmd_set(AirohaGswPhyState *p, uint16_t dev,
 {
     uint32_t addr = ((uint32_t)(dev & 0x1f) << 16) | reg;
     int i, free_slot = -1;
+
+    if ((dev & 0x1f) == GSW_PHY_MMD_VEND1 &&
+        reg == GSW_PHY_AD_CALIN && (val & GSW_PHY_DA_CALIN_FLAG)) {
+        /* Emulate a calibration cycle with an alternating result so the
+         * PHY driver's fine-tuning loops converge immediately.
+         */
+        p->cal_result ^= 1;
+    }
 
     for (i = 0; i < AIROHA_GSW_PHY_MMD_MAX; i++) {
         if (p->mmd[i].valid && p->mmd[i].addr == addr) {
@@ -149,6 +174,7 @@ static void gsw_phy_reset(AirohaGswState *s, int idx)
     p->mmd_next = 0;
     p->c45_dev = 0;
     p->c45_reg = 0;
+    p->cal_result = 0;
 
     p->regs[MII_BMCR] = MII_BMCR_AUTOEN | MII_BMCR_FD | MII_BMCR_SPEED1000;
     p->regs[MII_PHYID1] = 0x03a2;
