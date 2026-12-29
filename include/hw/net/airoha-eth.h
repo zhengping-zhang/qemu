@@ -36,12 +36,29 @@ typedef struct AirohaQdmaIrqQueue {
     uint32_t pending;
 } AirohaQdmaIrqQueue;
 
+#define AIROHA_ETH_NUM_TRTCM_BLOCKS 4
+#define AIROHA_ETH_NUM_TRTCM_PARAMS 512
+
+typedef struct AirohaQdmaTrtcmParam {
+    uint32_t key;
+    uint32_t lo;
+    uint32_t hi;
+    uint8_t valid;
+} AirohaQdmaTrtcmParam;
+
+typedef struct AirohaQdmaTrtcmBlock {
+    AirohaQdmaTrtcmParam params[AIROHA_ETH_NUM_TRTCM_PARAMS];
+    uint32_t data_lo;
+    uint32_t data_hi;
+} AirohaQdmaTrtcmBlock;
+
 typedef struct AirohaQdmaState {
     struct AirohaEthState *eth;
     int id;
     MemoryRegion iomem;
     uint32_t regs[0x2000 / 4];
     AirohaQdmaIrqQueue tx_irq[AIROHA_ETH_NUM_TX_IRQ_QUEUES];
+    AirohaQdmaTrtcmBlock trtcm[AIROHA_ETH_NUM_TRTCM_BLOCKS];
 } AirohaQdmaState;
 
 struct AirohaEthState {

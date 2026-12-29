@@ -47,6 +47,13 @@
 
 #define QDMA_REG_LMGR_INIT_CFG    0x1000
 
+#define QDMA_TRTCM_BLOCK_SIZE     0x10
+#define QDMA_TRTCM_PARAM_CFG_OFF  0x4
+#define QDMA_TRTCM_DATA_LO_OFF    0x8
+#define QDMA_TRTCM_DATA_HI_OFF    0xc
+#define QDMA_TRTCM_RW_CMD         BIT(31)
+#define QDMA_TRTCM_RW_DONE        BIT(30)
+
 /* TX descriptor control bits */
 #define QDMA_DESC_DONE            BIT(31)
 #define QDMA_DESC_MORE            BIT(29)
@@ -216,6 +223,53 @@ static inline uint32_t qdma_tx_irq_clear_off(int id)
 static inline uint32_t qdma_tx_irq_status_off(int id)
 {
     return id ? 0x0068 : 0x005c;
+}
+
+/* TRTCM parameter registers use an indirect request/data window. */
+static bool airoha_qdma_trtcm_lookup(hwaddr addr, unsigned *block,
+                                     hwaddr *reg)
+{
+    static const hwaddr bases[AIROHA_ETH_NUM_TRTCM_BLOCKS] = {
+        0x0070, /* REG_INGRESS_TRTCM_CFG */
+        0x1010, /* REG_EGRESS_TRTCM_CFG */
+        0x1080, /* REG_GLB_TRTCM_CFG */
+        0x1150, /* REG_SLA_TRTCM_CFG */
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+        if (addr >= bases[i] && addr < bases[i] + QDMA_TRTCM_BLOCK_SIZE) {
+            *block = i;
+            *reg = addr - bases[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static AirohaQdmaTrtcmParam *airoha_qdma_trtcm_find_param(
+    AirohaQdmaTrtcmBlock *t, uint32_t key, bool create)
+{
+    AirohaQdmaTrtcmParam *free_slot = NULL;
+
+    for (unsigned i = 0; i < AIROHA_ETH_NUM_TRTCM_PARAMS; i++) {
+        AirohaQdmaTrtcmParam *p = &t->params[i];
+
+        if (p->valid) {
+            if (p->key == key) {
+                return p;
+            }
+        } else if (!free_slot) {
+            free_slot = p;
+        }
+    }
+    if (!create || !free_slot) {
+        return NULL;
+    }
+    free_slot->valid = 1;
+    free_slot->key = key;
+    free_slot->lo = 0;
+    free_slot->hi = 0;
+    return free_slot;
 }
 
 /* ------------------------------------------------------------------ */
@@ -436,6 +490,7 @@ static void airoha_qdma_reset(AirohaQdmaState *q)
     int i;
 
     memset(q->regs, 0, sizeof(q->regs));
+    memset(q->trtcm, 0, sizeof(q->trtcm));
     for (i = 0; i < AIROHA_ETH_NUM_TX_IRQ_QUEUES; i++) {
         memset(&q->tx_irq[i], 0, sizeof(q->tx_irq[i]));
     }
@@ -617,6 +672,16 @@ static uint64_t airoha_qdma_read(void *opaque, hwaddr addr, unsigned size)
         return q->regs[addr / 4];
     }
 
+    {
+        unsigned block;
+        hwaddr reg;
+
+        if (airoha_qdma_trtcm_lookup(addr, &block, &reg) &&
+            reg == QDMA_TRTCM_PARAM_CFG_OFF) {
+            return q->regs[addr / 4] | QDMA_TRTCM_RW_DONE;
+        }
+    }
+
     return q->regs[addr / 4];
 }
 
@@ -681,6 +746,51 @@ static void airoha_qdma_write(void *opaque, hwaddr addr,
         /* LMGR_INIT_START is self clearing */
         q->regs[addr / 4] = v & ~BIT(31);
         return;
+    }
+
+    {
+        unsigned block;
+        hwaddr reg;
+
+        if (airoha_qdma_trtcm_lookup(addr, &block, &reg)) {
+            AirohaQdmaTrtcmBlock *t = &q->trtcm[block];
+
+            switch (reg) {
+            case QDMA_TRTCM_DATA_LO_OFF:
+                t->data_lo = v;
+                q->regs[addr / 4] = v;
+                return;
+            case QDMA_TRTCM_DATA_HI_OFF:
+                t->data_hi = v;
+                q->regs[addr / 4] = v;
+                return;
+            case QDMA_TRTCM_PARAM_CFG_OFF: {
+                uint32_t key = v & ~(QDMA_TRTCM_RW_CMD | QDMA_TRTCM_RW_DONE);
+
+                if (v & QDMA_TRTCM_RW_CMD) {
+                    AirohaQdmaTrtcmParam *p =
+                        airoha_qdma_trtcm_find_param(t, key, true);
+
+                    if (p) {
+                        p->lo = t->data_lo;
+                        p->hi = t->data_hi;
+                    }
+                } else {
+                    AirohaQdmaTrtcmParam *p =
+                        airoha_qdma_trtcm_find_param(t, key, false);
+
+                    t->data_lo = p ? p->lo : 0;
+                    t->data_hi = p ? p->hi : 0;
+                    q->regs[(addr + 4) / 4] = t->data_lo;
+                    q->regs[(addr + 8) / 4] = t->data_hi;
+                }
+                q->regs[addr / 4] = v | QDMA_TRTCM_RW_DONE;
+                return;
+            }
+            default:
+                break;
+            }
+        }
     }
 
     if (addr >= 0x0100 && addr < 0x0200) {
