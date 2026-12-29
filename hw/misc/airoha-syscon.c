@@ -42,6 +42,7 @@
 #define AIROHA_SYSCTRL_SIZE      0xc0
 
 /* SCU registers */
+#define SCU_PDIDR                0x5c
 #define SCU_PMC                  0x80
 #define SCU_NP_SCU_PCIC          0x88
 #define SCU_NP_SCU_SSTR          0x9c
@@ -173,6 +174,12 @@ static void airoha_syscon_reset(DeviceState *dev)
         airoha_syscon_set32(s, CHIP_SCU_LAN_LED1_MAPPING, 0x00043210);
         break;
     case AIROHA_SYSCON_SCU:
+        /*
+         * Report the E2 silicon product ID.  The airoha PCS driver uses
+         * PDIDR.PRODUCT_ID < 2 to select the legacy manual RX calibration
+         * path, which requires a locked FBCK signal from the analog PLL.
+         */
+        airoha_syscon_set32(s, SCU_PDIDR, 0x00000002);
         airoha_syscon_set32(s, SCU_PMC,
                             0x00010000 |
                             (wdog_reset ? SCU_PMC_WDOG_RST : 0));

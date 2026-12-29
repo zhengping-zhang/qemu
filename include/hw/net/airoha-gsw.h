@@ -19,6 +19,7 @@
 
 struct AirohaGswState;
 struct AirohaEthState;
+struct As21xxxPhyState;
 
 #define TYPE_AIROHA_GSW "airoha-gsw"
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaGswState, AIROHA_GSW)
@@ -67,6 +68,8 @@ struct AirohaGswState {
     MemoryRegion iomem;
     qemu_irq irq;
     struct AirohaEthState *eth;
+    struct As21xxxPhyState *as21phy;
+    uint16_t ext_c45_reg;
 
     AirohaGswPortState ports[AIROHA_GSW_NUM_NIC_PORTS];
 

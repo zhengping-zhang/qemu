@@ -15,6 +15,7 @@
 #include "qemu/osdep.h"
 #include "hw/net/airoha-gsw.h"
 #include "hw/net/airoha-eth.h"
+#include "hw/net/as21xxx-phy.h"
 #include "hw/net/mii.h"
 #include "hw/core/qdev-properties.h"
 #include "net/eth.h"
@@ -269,7 +270,16 @@ static void gsw_phy_iac_write(AirohaGswState *s, uint32_t val)
 
     if (st == 1) {
         /* Clause 22 */
-        if (phy >= 9 && phy <= 12) {
+        if (phy == AS21XXX_MDIO_ADDR && s->as21phy) {
+            if (cmd == 1) {
+                as21xxx_phy_c22_write(s->as21phy, reg, data);
+            } else if (cmd == 2) {
+                out = (out & ~0xffff) |
+                      as21xxx_phy_c22_read(s->as21phy, reg);
+            } else {
+                out = (out & ~0xffff) | 0xffff;
+            }
+        } else if (phy >= 9 && phy <= 12) {
             int port = phy - 8;
             if (cmd == 1) {
                 gsw_phy_c22_write(s, port, reg, data);
@@ -284,7 +294,27 @@ static void gsw_phy_iac_write(AirohaGswState *s, uint32_t val)
         }
     } else if (st == 0) {
         /* Clause 45 */
-        if (phy >= 9 && phy <= 12) {
+        if (phy == AS21XXX_MDIO_ADDR && s->as21phy) {
+            uint8_t devad = (val >> 25) & 0x1f;
+
+            switch (cmd) {
+            case 0:
+                s->ext_c45_reg = data;
+                break;
+            case 1:
+                as21xxx_phy_c45_write(s->as21phy, devad,
+                                      s->ext_c45_reg, data);
+                break;
+            case 2:
+                out = (out & ~0xffff) |
+                      as21xxx_phy_c45_read(s->as21phy, devad,
+                                           s->ext_c45_reg);
+                break;
+            default:
+                out = (out & ~0xffff) | 0xffff;
+                break;
+            }
+        } else if (phy >= 9 && phy <= 12) {
             int port = phy - 8;
             AirohaGswPhyState *p = &s->phy[port - GSW_NIC_FIRST_PORT];
 
@@ -1047,6 +1077,7 @@ static void airoha_gsw_reset_state(AirohaGswState *s)
     memset(s->vlan_valid, 0, sizeof(s->vlan_valid));
     gsw_fdb_flush(s);
     s->phy_iac = 0;
+    s->ext_c45_reg = 0;
 
     s->regs[0x7ffc / 4] = 0x75310000;
     s->regs[0x781c / 4] = 0x75310000;

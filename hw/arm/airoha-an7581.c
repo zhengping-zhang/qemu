@@ -24,6 +24,7 @@
 #include "hw/nvram/eeprom_at24c.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/spi-nand.h"
+#include "net/net.h"
 #include "system/blockdev.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -73,6 +74,8 @@ static void airoha_an7581_init(Object *obj)
     object_initialize_child(obj, "watchdog", &s->watchdog, TYPE_AIROHA_WDT);
     object_initialize_child(obj, "eth", &s->eth, TYPE_AIROHA_ETH);
     object_initialize_child(obj, "gsw", &s->gsw, TYPE_AIROHA_GSW);
+    object_initialize_child(obj, "pcs", &s->pcs, TYPE_AIROHA_PCS);
+    object_initialize_child(obj, "as21phy", &s->as21phy, TYPE_AS21XXX_PHY);
     object_initialize_child(obj, "snfi", &s->snfi, TYPE_AIROHA_SNFI);
     object_initialize_child(obj, "msdc", &s->msdc, TYPE_AIROHA_MSDC);
     for (size_t i = 0; i < AIROHA_AN7581_NUM_I2C; i++) {
@@ -97,6 +100,9 @@ static void airoha_an7581_init(Object *obj)
 
     s->eth.gsw = &s->gsw;
     s->gsw.eth = &s->eth;
+    s->gsw.as21phy = &s->as21phy;
+    s->pcs.eth = &s->eth;
+    s->as21phy.eth = &s->eth;
     s->scu.eth = &s->eth;
     s->scu.gsw = &s->gsw;
     s->scu.snfi = &s->snfi;
@@ -287,7 +293,11 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
         }
     }
 
-    /* Frame engine + QDMA0/1 + GDM1 conduit */
+    /*
+     * Frame engine + QDMA0/1 + GDM1/GDM4 conduits.  The WAN backend is
+     * attached with -nic ...,model=wan0.
+     */
+    qemu_configure_nic_device(DEVICE(&s->eth), false, "wan0");
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->eth), errp)) {
         return;
     }
@@ -302,6 +312,18 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
             sysbus_connect_irq(SYS_BUS_DEVICE(&s->eth), j,
                                qdev_get_gpio_in(gicdev, eth_spis[j]));
         }
+    }
+
+    /* Ethernet PCS/SerDes (0x1fa09000 + 0x1fa70000..0x1fa7bfff). */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pcs), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->pcs), 0, 0x1fa09000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->pcs), 1, 0x1fa70000);
+
+    /* External AS21xxx/8831 PHY behind the switch's indirect MDIO. */
+    if (!qdev_realize(DEVICE(&s->as21phy), NULL, errp)) {
+        return;
     }
 
     /* Integrated Ethernet switch (GSW) */
@@ -434,6 +456,25 @@ static void airoha_set_okay_by_compatible(void *fdt, const char *compatible)
     }
 }
 
+static void airoha_enable_gdm4(void *fdt)
+{
+    int offset = fdt_node_offset_by_compatible(fdt, -1, "airoha,eth-mac");
+
+    while (offset >= 0) {
+        int len;
+        const uint8_t *reg = fdt_getprop(fdt, offset, "reg", &len);
+
+        if (reg && len >= sizeof(uint32_t) &&
+            ldl_be_p(reg) == 4 &&
+            fdt_setprop_string(fdt, offset, "status", "okay") < 0) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "airoha-an7581: failed to enable gdm4\n");
+        }
+        offset = fdt_node_offset_by_compatible(fdt, offset,
+                                               "airoha,eth-mac");
+    }
+}
+
 /*
  * Reduce the stock OpenWrt AN7581 DTB to the hardware modelled by M0.
  * Everything not implemented yet is nop'ed out so Linux does not probe
@@ -461,6 +502,7 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "airoha,en7581-wdt",
         "airoha,en7581-eth",
         "airoha,en7581-switch",
+        "airoha,an7581-pcs-eth",
         "airoha,en7581-pcie",
         "airoha,en7581-pcie-phy",
         "airoha,en7581-snand",
@@ -534,6 +576,7 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
      */
     airoha_set_okay_by_compatible(fdt, "airoha,en7581-snand");
     airoha_set_okay_by_path(fdt, "/soc/i2c0@1fbf8000");
+    airoha_enable_gdm4(fdt);
     if (ms->has_emmc) {
         airoha_set_okay_by_compatible(fdt, "mediatek,mt7622-mmc");
     }

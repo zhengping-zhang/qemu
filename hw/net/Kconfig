@@ -65,6 +65,12 @@ config AIROHA_ETH
 config AIROHA_GSW
     bool
 
+config AIROHA_PCS
+    bool
+
+config AIROHA_AS21XXX_PHY
+    bool
+
 config AIROHA_MT7992
     bool
 

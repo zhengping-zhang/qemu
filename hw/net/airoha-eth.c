@@ -71,19 +71,24 @@
 #define QDMA_RX_RING_1            1
 #define QDMA_MAX_TX_FRAME         65536
 
-/* GDM1 MIB counters (based on GDM1_BASE = 0x500). */
-#define GDM1_MIB_TX_OK_PKT_L      0x0604
-#define GDM1_MIB_TX_OK_PKT_H      0x0780
-#define GDM1_MIB_TX_OK_BYTE_L     0x060c
-#define GDM1_MIB_TX_OK_BYTE_H     0x0784
-#define GDM1_MIB_TX_ETH_BC        0x061c
-#define GDM1_MIB_TX_ETH_MC        0x0620
-#define GDM1_MIB_RX_OK_PKT_L      0x0648
-#define GDM1_MIB_RX_OK_PKT_H      0x0790
-#define GDM1_MIB_RX_OK_BYTE_L     0x065c
-#define GDM1_MIB_RX_OK_BYTE_H     0x0794
-#define GDM1_MIB_RX_ETH_BC        0x066c
-#define GDM1_MIB_RX_ETH_MC        0x0670
+#define GDM1_MIB_BASE             0x0500
+#define GDM4_MIB_BASE             0x2500
+#define GDM4_FPORT                9 /* FE_PSE_PORT_GDM4 */
+#define GDM4_SRCPORT              0x18 /* HSGMII_LAN_7581_ETH_SRCPORT */
+
+/* GDM MIB counter offsets relative to GDM_BASE(_n). */
+#define GDM_MIB_TX_OK_PKT_L       0x0104
+#define GDM_MIB_TX_OK_PKT_H       0x0280
+#define GDM_MIB_TX_OK_BYTE_L      0x010c
+#define GDM_MIB_TX_OK_BYTE_H      0x0284
+#define GDM_MIB_TX_ETH_BC         0x011c
+#define GDM_MIB_TX_ETH_MC         0x0120
+#define GDM_MIB_RX_OK_PKT_L       0x0148
+#define GDM_MIB_RX_OK_PKT_H       0x0290
+#define GDM_MIB_RX_OK_BYTE_L      0x015c
+#define GDM_MIB_RX_OK_BYTE_H      0x0294
+#define GDM_MIB_RX_ETH_BC         0x016c
+#define GDM_MIB_RX_ETH_MC         0x0170
 
 static void airoha_eth_mib_add64(AirohaEthState *s, uint32_t lo_off,
                                  uint32_t hi_off, uint64_t delta)
@@ -106,13 +111,17 @@ static bool airoha_eth_is_broadcast(const uint8_t *buf)
     return true;
 }
 
-static void airoha_eth_mib_count(AirohaEthState *s, bool tx,
-                                 const uint8_t *buf, size_t len)
+static void airoha_eth_mib_count(AirohaEthState *s, uint32_t base,
+                                 bool tx, const uint8_t *buf, size_t len)
 {
-    uint32_t pkt_lo = tx ? GDM1_MIB_TX_OK_PKT_L : GDM1_MIB_RX_OK_PKT_L;
-    uint32_t pkt_hi = tx ? GDM1_MIB_TX_OK_PKT_H : GDM1_MIB_RX_OK_PKT_H;
-    uint32_t byte_lo = tx ? GDM1_MIB_TX_OK_BYTE_L : GDM1_MIB_RX_OK_BYTE_L;
-    uint32_t byte_hi = tx ? GDM1_MIB_TX_OK_BYTE_H : GDM1_MIB_RX_OK_BYTE_H;
+    uint32_t pkt_lo = base +
+        (tx ? GDM_MIB_TX_OK_PKT_L : GDM_MIB_RX_OK_PKT_L);
+    uint32_t pkt_hi = base +
+        (tx ? GDM_MIB_TX_OK_PKT_H : GDM_MIB_RX_OK_PKT_H);
+    uint32_t byte_lo = base +
+        (tx ? GDM_MIB_TX_OK_BYTE_L : GDM_MIB_RX_OK_BYTE_L);
+    uint32_t byte_hi = base +
+        (tx ? GDM_MIB_TX_OK_BYTE_H : GDM_MIB_RX_OK_BYTE_H);
 
     airoha_eth_mib_add64(s, pkt_lo, pkt_hi, 1);
     airoha_eth_mib_add64(s, byte_lo, byte_hi, len);
@@ -121,10 +130,12 @@ static void airoha_eth_mib_count(AirohaEthState *s, bool tx,
         return;
     }
     if (airoha_eth_is_broadcast(buf)) {
-        uint32_t off = tx ? GDM1_MIB_TX_ETH_BC : GDM1_MIB_RX_ETH_BC;
+        uint32_t off = base +
+            (tx ? GDM_MIB_TX_ETH_BC : GDM_MIB_RX_ETH_BC);
         s->fe_regs[off / 4]++;
     } else if (buf[0] & 1) {
-        uint32_t off = tx ? GDM1_MIB_TX_ETH_MC : GDM1_MIB_RX_ETH_MC;
+        uint32_t off = base +
+            (tx ? GDM_MIB_TX_ETH_MC : GDM_MIB_RX_ETH_MC);
         s->fe_regs[off / 4]++;
     }
 }
@@ -309,17 +320,40 @@ static void eth_fix_checksums(uint8_t *f, size_t len)
     stw_be_p(f + l4 + coff, c);
 }
 
-static void eth_tx_sink(AirohaEthState *s, uint8_t *f, size_t len,
-                        uint16_t tag)
+static void airoha_eth_wan_tx(AirohaEthState *s, const uint8_t *buf,
+                              size_t len)
 {
+    NetClientState *nc;
+
+    if (!s->nic) {
+        return;
+    }
+    nc = qemu_get_queue(s->nic);
+    if (!nc->peer || nc->link_down) {
+        return;
+    }
+    qemu_send_packet(nc, buf, len);
+}
+
+static void eth_tx_sink(AirohaEthState *s, int qdma_id, uint32_t msg1,
+                        uint8_t *f, size_t len, uint16_t tag)
+{
+    uint8_t fport = (msg1 >> QDMA_TXMSG_FPORT_SHIFT) &
+                    QDMA_TXMSG_FPORT_MASK;
+
+    if (qdma_id == 1 && fport == GDM4_FPORT) {
+        airoha_eth_mib_count(s, GDM4_MIB_BASE, true, f, len);
+        airoha_eth_wan_tx(s, f, len);
+        return;
+    }
     if (s->gsw) {
-        airoha_eth_mib_count(s, true, f, len);
+        airoha_eth_mib_count(s, GDM1_MIB_BASE, true, f, len);
         airoha_gsw_tx_from_cpu(s->gsw, f, len, tag);
     }
 }
 
-static void eth_tso_segment(AirohaEthState *s, uint8_t *f, size_t len,
-                            uint16_t tag)
+static void eth_tso_segment(AirohaEthState *s, int qdma_id, uint32_t msg1,
+                            uint8_t *f, size_t len, uint16_t tag)
 {
     size_t l3, l4, hlen, payload, off;
     int ipver, proto;
@@ -330,14 +364,14 @@ static void eth_tso_segment(AirohaEthState *s, uint8_t *f, size_t len,
 
     if (!eth_parse_l3l4(f, len, &l3, &ipver, &l4, &proto) || proto != 6) {
         eth_fix_checksums(f, len);
-        eth_tx_sink(s, f, len, tag);
+        eth_tx_sink(s, qdma_id, msg1, f, len, tag);
         return;
     }
     hlen = l4 + ((f[l4 + 12] >> 4) * 4);
     mss = lduw_be_p(f + l4 + 16);
     if (hlen >= len || mss == 0) {
         eth_fix_checksums(f, len);
-        eth_tx_sink(s, f, len, tag);
+        eth_tx_sink(s, qdma_id, msg1, f, len, tag);
         return;
     }
     payload = len - hlen;
@@ -367,7 +401,7 @@ static void eth_tso_segment(AirohaEthState *s, uint8_t *f, size_t len,
             seg[l4 + 13] &= ~0x80;
         }
         eth_fix_checksums(seg, hlen + n);
-        eth_tx_sink(s, seg, hlen + n, tag);
+        eth_tx_sink(s, qdma_id, msg1, seg, hlen + n, tag);
     }
 }
 
@@ -453,6 +487,7 @@ static void airoha_qdma_process_tx_ring(AirohaQdmaState *q, int qid)
     uint8_t *pkt;
     size_t pkt_len = 0;
     uint32_t frame_msg0 = 0;
+    uint32_t frame_msg1 = 0;
     bool in_frame = false, drop_frame = false;
     int guard = 0;
     bool completed = false;
@@ -469,7 +504,7 @@ static void airoha_qdma_process_tx_ring(AirohaQdmaState *q, int qid)
         uint32_t index = dma;
         uint64_t desc_addr = (uint64_t)base + (uint64_t)index * QDMA_DESC_SIZE;
         uint32_t dwords[QDMA_DESC_WORDS];
-        uint32_t ctrl, addr, msg0, len;
+        uint32_t ctrl, addr, msg0, msg1, len;
         bool more;
 
         if (eth_dma_read(desc_addr, dwords, sizeof(dwords)) != MEMTX_OK) {
@@ -478,12 +513,14 @@ static void airoha_qdma_process_tx_ring(AirohaQdmaState *q, int qid)
         ctrl = ldl_le_p(&dwords[1]);
         addr = ldl_le_p(&dwords[2]);
         msg0 = ldl_le_p(&dwords[4]);
+        msg1 = ldl_le_p(&dwords[5]);
         len = ctrl & QDMA_DESC_LEN_MASK;
         more = !!(ctrl & QDMA_DESC_MORE);
 
         if (!in_frame) {
             pkt_len = 0;
             frame_msg0 = msg0;
+            frame_msg1 = msg1;
             in_frame = true;
             drop_frame = false;
         }
@@ -518,12 +555,14 @@ static void airoha_qdma_process_tx_ring(AirohaQdmaState *q, int qid)
                                              QDMA_TXMSG_UCO |
                                              QDMA_TXMSG_TCO));
                 if (tso) {
-                    eth_tso_segment(q->eth, pkt, pkt_len, tag);
+                    eth_tso_segment(q->eth, q->id, frame_msg1,
+                                    pkt, pkt_len, tag);
                 } else {
                     if (csum) {
                         eth_fix_checksums(pkt, pkt_len);
                     }
-                    eth_tx_sink(q->eth, pkt, pkt_len, tag);
+                    eth_tx_sink(q->eth, q->id, frame_msg1,
+                                pkt, pkt_len, tag);
                 }
             }
         }
@@ -691,13 +730,13 @@ static const MemoryRegionOps airoha_qdma_ops = {
 };
 
 /* ------------------------------------------------------------------ */
-/* RX delivery from switch to QDMA0 ring 1                             */
+/* RX delivery from switch (GDM1) and WAN PHY (GDM4)                   */
 
-void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
-                              size_t len)
+static void airoha_eth_rx_deliver(AirohaEthState *s, int qdma_id, int qid,
+                                  uint32_t sport, bool dsa,
+                                  const uint8_t *buf, size_t len)
 {
     AirohaQdmaState *q;
-    const int qid = QDMA_RX_RING_1;
     uint32_t base, ndesc, cpu, dma, idx;
     uint64_t desc_addr;
     uint32_t dwords[QDMA_DESC_WORDS];
@@ -706,10 +745,10 @@ void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
     if (!s || !len || len > 0xffff) {
         return;
     }
-    if (!s->gsw) {
+    if (dsa && !s->gsw) {
         return;
     }
-    q = &s->qdma[0];
+    q = &s->qdma[qdma_id];
 
     base = q->regs[qdma_rx_ring_base_off(qid) / 4];
     ndesc = q->regs[qdma_rx_ring_size_off(qid) / 4] & 0xffff;
@@ -741,13 +780,18 @@ void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
 
     new_ctrl = QDMA_DESC_DONE | (uint32_t)len;
     stl_le_p(&dwords[1], new_ctrl);
-    /*
-     * SPTAG = 0xff forces the stack through the MTK DSA tag driver;
-     * SPORT 0x10..0x14 maps to GDM1 port index 0.
-     */
-    msg0 = (0xffu << QDMA_RXMSG_SPTAG_SHIFT);
+    if (dsa) {
+        /*
+         * SPTAG = 0xff forces the stack through the MTK DSA tag driver;
+         * SPORT 0x10..0x14 maps to GDM1 port index 0.
+         */
+        msg0 = 0xffu << QDMA_RXMSG_SPTAG_SHIFT;
+        msg1 = (sport << 21) | (0x08u << 16) | 0xffffu;
+    } else {
+        msg0 = 0;
+        msg1 = (sport << 21) | 0xffffu;
+    }
     stl_le_p(&dwords[4], msg0);
-    msg1 = (0x10u << 21) | (0x08u << 16) | 0xffffu;
     stl_le_p(&dwords[5], msg1);
     stl_le_p(&dwords[6], 0);
     stl_le_p(&dwords[7], 0);
@@ -756,7 +800,8 @@ void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
         return;
     }
 
-    airoha_eth_mib_count(s, false, buf, len);
+    airoha_eth_mib_count(s, dsa ? GDM1_MIB_BASE : GDM4_MIB_BASE,
+                         false, buf, len);
 
     dma = (idx + 1) % ndesc;
     q->regs[qdma_rx_ring_dma_off(qid) / 4] =
@@ -766,6 +811,41 @@ void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
     q->regs[qdma_status_off(1) / 4] |= BIT(qid);
     airoha_qdma_update_irq(q);
 }
+
+void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
+                              size_t len)
+{
+    airoha_eth_rx_deliver(s, 0, QDMA_RX_RING_1, 0x10, true, buf, len);
+}
+
+bool airoha_eth_wan_link_up(AirohaEthState *s)
+{
+    NetClientState *nc;
+
+    if (!s || !s->nic) {
+        return false;
+    }
+    nc = qemu_get_queue(s->nic);
+    return nc && nc->peer && !nc->link_down;
+}
+
+static ssize_t airoha_eth_wan_receive(NetClientState *nc,
+                                      const uint8_t *buf, size_t size)
+{
+    AirohaEthState *s = qemu_get_nic_opaque(nc);
+
+    if (s && size >= 14) {
+        airoha_eth_rx_deliver(s, 1, QDMA_RX_RING_1, GDM4_SRCPORT, false,
+                              buf, size);
+    }
+    return size;
+}
+
+static NetClientInfo net_airoha_eth_wan_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .receive = airoha_eth_wan_receive,
+};
 
 /* ------------------------------------------------------------------ */
 /* FE register file                                                    */
@@ -880,14 +960,37 @@ static void airoha_eth_init(Object *obj)
 
 static void airoha_eth_realize(DeviceState *dev, Error **errp)
 {
-    airoha_eth_reset_state(AIROHA_ETH(dev));
+    AirohaEthState *s = AIROHA_ETH(dev);
+
+    airoha_eth_reset_state(s);
+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    s->nic = qemu_new_nic(&net_airoha_eth_wan_info, &s->conf,
+                          object_get_typename(OBJECT(dev)), dev->id,
+                          &dev->mem_reentrancy_guard, s);
+    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
 }
+
+static void airoha_eth_unrealize(DeviceState *dev)
+{
+    AirohaEthState *s = AIROHA_ETH(dev);
+
+    if (s->nic) {
+        qemu_del_nic(s->nic);
+        s->nic = NULL;
+    }
+}
+
+static const Property airoha_eth_properties[] = {
+    DEFINE_NIC_PROPERTIES(AirohaEthState, conf),
+};
 
 static void airoha_eth_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = airoha_eth_realize;
+    dc->unrealize = airoha_eth_unrealize;
+    device_class_set_props(dc, airoha_eth_properties);
     device_class_set_legacy_reset(dc, airoha_eth_reset);
     dc->desc = "Airoha AN7581 Ethernet frame engine";
 }

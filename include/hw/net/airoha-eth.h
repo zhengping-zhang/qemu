@@ -1,9 +1,10 @@
 /*
- * Airoha AN7581 / EN7581 frame engine, QDMA and GDM1 conduit
+ * Airoha AN7581 / EN7581 frame engine, QDMA and GDM1/GDM4 conduits
  *
  * Minimal model sufficient for the stock Linux airoha_eth driver to
- * probe, register the GDM1 DSA conduit and move frames between the
- * switch CPU port and the four QDMA TX/RX rings.
+ * probe, register the GDM1 DSA conduit and GDM4 WAN device, and move
+ * frames between the switch CPU port, the WAN NIC and the QDMA TX/RX
+ * rings.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -13,6 +14,7 @@
 
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
+#include "net/net.h"
 #include "qom/object.h"
 
 struct AirohaGswState;
@@ -56,10 +58,17 @@ struct AirohaEthState {
      * the whole third page accessible (e.g. GDM4 offsets up to 0x27fc).
      */
     uint32_t fe_regs[0x3000 / 4];
+
+    /* GDM4 WAN host-side NIC, exposed as model=wan0. */
+    NICConf conf;
+    NICState *nic;
 };
 
 /* Called by the switch model to deliver a frame to the GDM1 conduit. */
 void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
                               size_t len);
+
+/* True when the GDM4 WAN backend is present and the link is up. */
+bool airoha_eth_wan_link_up(AirohaEthState *s);
 
 #endif /* HW_NET_AIROHA_ETH_H */

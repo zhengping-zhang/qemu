@@ -630,6 +630,8 @@ config AIROHA_AN7581
     select AIROHA_WDT
     select AIROHA_ETH
     select AIROHA_GSW
+    select AIROHA_PCS
+    select AIROHA_AS21XXX_PHY
     select AIROHA_MT7992
     select AIROHA_SNFI
     select AIROHA_MSDC

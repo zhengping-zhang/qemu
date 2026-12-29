@@ -14,6 +14,8 @@
 #include "hw/misc/airoha-syscon.h"
 #include "hw/net/airoha-eth.h"
 #include "hw/net/airoha-gsw.h"
+#include "hw/net/airoha-pcs.h"
+#include "hw/net/as21xxx-phy.h"
 #include "hw/sd/airoha-msdc.h"
 #include "hw/ssi/airoha-snfi.h"
 #include "hw/watchdog/airoha-wdt.h"
@@ -54,6 +56,8 @@ struct AirohaAn7581State {
     AirohaWdtState watchdog;
     AirohaEthState eth;
     AirohaGswState gsw;
+    AirohaPcsState pcs;
+    As21xxxPhyState as21phy;
     AirohaPciePhyState pcie_phy;
     AirohaPcieState pcie[AIROHA_AN7581_NUM_PCIE];
     AirohaSnfiState snfi;
