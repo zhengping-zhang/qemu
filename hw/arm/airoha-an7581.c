@@ -434,6 +434,85 @@ static void airoha_nop_node_by_path(void *fdt, const char *path)
     }
 }
 
+static void airoha_set_reserved_mem_reg(void *fdt, int node,
+                                        uint64_t base, uint64_t size)
+{
+    uint32_t reg[4] = {
+        cpu_to_be32(base >> 32), cpu_to_be32(base & 0xffffffff),
+        cpu_to_be32(size >> 32), cpu_to_be32(size & 0xffffffff),
+    };
+
+    if (fdt_setprop(fdt, node, "reg", reg, sizeof(reg)) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-an7581: failed to relocate reserved-memory\n");
+    }
+}
+
+static void airoha_prune_reserved_memory(void *fdt, uint64_t ram_end)
+{
+    GArray *to_nop = g_array_new(FALSE, FALSE, sizeof(int));
+    int offset = fdt_path_offset(fdt, "/reserved-memory");
+    int child;
+    int qdma0 = -1, qdma1 = -1;
+    uint64_t qdma0_size = 0, qdma1_size = 0;
+
+    if (offset < 0) {
+        g_array_free(to_nop, TRUE);
+        return;
+    }
+
+    /*
+     * Preserve the QDMA forwarding buffers referenced by the frame engine
+     * memory-region properties; the remaining reserved regions belong to
+     * unmodelled NPU/OP-TEE/ATF components.
+     *
+     * The stock addresses overlap the region where QEMU places the DTB
+     * (loader_start + 128 MiB).  Move the buffers to the top of RAM so the
+     * kernel can reserve them without colliding with the DTB.
+     */
+    for (child = fdt_first_subnode(fdt, offset); child >= 0;
+         child = fdt_next_subnode(fdt, child)) {
+        const char *name = fdt_get_name(fdt, child, NULL);
+        const uint8_t *reg;
+        int len;
+        uint64_t size = 0;
+
+        if (!name) {
+            continue;
+        }
+        if (!g_str_has_prefix(name, "qdma0-buf") &&
+            !g_str_has_prefix(name, "qdma1-buf")) {
+            g_array_append_val(to_nop, child);
+            continue;
+        }
+        reg = fdt_getprop(fdt, child, "reg", &len);
+        if (reg && len >= 16) {
+            size = ((uint64_t)ldl_be_p(reg + 8) << 32) |
+                   ldl_be_p(reg + 12);
+        }
+        if (g_str_has_prefix(name, "qdma0-buf")) {
+            qdma0 = child;
+            qdma0_size = size;
+        } else {
+            qdma1 = child;
+            qdma1_size = size;
+        }
+    }
+    if (qdma0 >= 0 && qdma1 >= 0 && qdma0_size && qdma1_size &&
+        ram_end > AIROHA_AN7581_RAM_START &&
+        qdma0_size + qdma1_size < ram_end - AIROHA_AN7581_RAM_START) {
+        uint64_t qdma1_base = ram_end - qdma1_size;
+        uint64_t qdma0_base = qdma1_base - qdma0_size;
+
+        airoha_set_reserved_mem_reg(fdt, qdma0, qdma0_base, qdma0_size);
+        airoha_set_reserved_mem_reg(fdt, qdma1, qdma1_base, qdma1_size);
+    }
+    for (guint i = 0; i < to_nop->len; i++) {
+        fdt_nop_node(fdt, g_array_index(to_nop, int, i));
+    }
+    g_array_free(to_nop, TRUE);
+}
+
 static void airoha_set_okay_by_path(void *fdt, const char *path)
 {
     int offset = fdt_path_offset(fdt, path);
@@ -505,6 +584,7 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
         "airoha,en7581-eth",
         "airoha,en7581-switch",
         "airoha,an7581-pcs-eth",
+        "airoha,an7581-pcs-pon",
         "airoha,en7581-pcie",
         "airoha,en7581-pcie-phy",
         "airoha,en7581-snand",
@@ -535,7 +615,8 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
 
     airoha_nop_node_by_path(fdt, "/cpufreq");
     airoha_nop_node_by_path(fdt, "/thermal-zones");
-    airoha_nop_node_by_path(fdt, "/reserved-memory");
+    airoha_prune_reserved_memory(fdt,
+                                 AIROHA_AN7581_RAM_START + info->ram_size);
     airoha_nop_node_by_path(fdt, "/sound");
 
     /*
@@ -617,23 +698,18 @@ static void airoha_an7581_modify_dtb(const struct arm_boot_info *info,
     }
 
     /*
-     * The frame engine driver falls back to dmam_alloc_coherent() when
-     * memory-region is absent.  We removed /reserved-memory above, so
-     * drop the reserved-memory references as well.
+     * Keep the QDMA reserved-memory references so the frame engine driver
+     * uses the reserved forwarding buffers instead of falling back to a
+     * large contiguous dmam_alloc_coherent() allocation (the prplOS 6.6
+     * driver requests 32 MiB, above MAX_ORDER on the 512 MiB guest).
+     * Only the NPU reference goes away because the NPU node is removed.
      */
     soc = fdt_node_offset_by_compatible(fdt, -1, "airoha,en7581-eth");
     if (soc >= 0) {
-        static const char *const eth_props_to_nop[] = {
-            "memory-region",
-            "memory-region-names",
-            "airoha,npu",
-        };
-        for (size_t i = 0; i < ARRAY_SIZE(eth_props_to_nop); i++) {
-            if (fdt_nop_property(fdt, soc, eth_props_to_nop[i]) < 0) {
-                qemu_log_mask(LOG_GUEST_ERROR,
-                              "airoha-an7581: failed to nop eth prop %s\n",
-                              eth_props_to_nop[i]);
-            }
+        if (fdt_nop_property(fdt, soc, "airoha,npu") < 0) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "airoha-an7581: failed to nop eth prop %s\n",
+                          "airoha,npu");
         }
     }
 
