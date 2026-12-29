@@ -16,16 +16,20 @@
 OBJECT_DECLARE_SIMPLE_TYPE(AirohaMsdcState, AIROHA_MSDC)
 
 #define AIROHA_MSDC_MMIO_SIZE 0x1000
+#define AIROHA_MSDC_TOP_SIZE  0x1000
 #define AIROHA_MSDC_NREGS     (AIROHA_MSDC_MMIO_SIZE / 4)
+#define AIROHA_MSDC_TOP_NREGS (AIROHA_MSDC_TOP_SIZE / 4)
 
 struct AirohaMsdcState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    MemoryRegion top_iomem;
     qemu_irq irq;
     SDBus sdbus;
 
     uint32_t regs[AIROHA_MSDC_NREGS];
+    uint32_t top_regs[AIROHA_MSDC_TOP_NREGS];
     uint32_t xfer_left;
     bool xfer_write;
     bool auto_stop;

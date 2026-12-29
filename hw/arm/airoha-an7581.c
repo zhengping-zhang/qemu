@@ -276,6 +276,7 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->msdc), 0, 0x1fa0e000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->msdc), 1, 0x1fa0c000);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->msdc), 0,
                        qdev_get_gpio_in(gicdev, 170));
 

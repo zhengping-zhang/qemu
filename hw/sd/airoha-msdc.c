@@ -382,11 +382,63 @@ static const MemoryRegionOps msdc_ops = {
     .impl.max_access_size = 4,
 };
 
+static uint64_t msdc_top_read(void *opaque, hwaddr addr, unsigned size)
+{
+    AirohaMsdcState *s = opaque;
+    uint32_t v;
+
+    if (addr + size > AIROHA_MSDC_TOP_SIZE || size > 4) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-msdc: top read out of range 0x%" HWADDR_PRIx
+                      " size %u\n", addr, size);
+        return 0;
+    }
+    v = s->top_regs[(addr & ~3) / 4];
+    if (size < 4) {
+        v = (v >> ((addr & 3) * 8)) & ((1ULL << (size * 8)) - 1);
+    }
+    return v;
+}
+
+static void msdc_top_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+    AirohaMsdcState *s = opaque;
+    uint32_t v = val;
+    hwaddr a;
+
+    if (addr + size > AIROHA_MSDC_TOP_SIZE || size > 4) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "airoha-msdc: top write out of range 0x%" HWADDR_PRIx
+                      " size %u\n", addr, size);
+        return;
+    }
+    a = addr & ~3;
+    if (size < 4) {
+        uint32_t sh = (addr & 3) * 8;
+        uint32_t m = ((1ULL << (size * 8)) - 1) << sh;
+
+        v = (s->top_regs[a / 4] & ~m) | ((v << sh) & m);
+    }
+    s->top_regs[a / 4] = v;
+}
+
+static const MemoryRegionOps msdc_top_ops = {
+    .read = msdc_top_read,
+    .write = msdc_top_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 static void msdc_reset(DeviceState *dev)
 {
     AirohaMsdcState *s = AIROHA_MSDC(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->top_regs, 0, sizeof(s->top_regs));
     msdc_reset_fifo(s);
     qemu_irq_lower(s->irq);
 }
@@ -400,6 +452,9 @@ static void msdc_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &msdc_ops, s, "airoha-msdc",
                           AIROHA_MSDC_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->top_iomem, obj, &msdc_top_ops, s,
+                          "airoha-msdc-top", AIROHA_MSDC_TOP_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->top_iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
