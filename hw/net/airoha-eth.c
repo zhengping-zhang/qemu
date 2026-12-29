@@ -68,6 +68,7 @@
 #define QDMA_RXMSG_SPTAG_SHIFT    14
 #define QDMA_RXMSG_SPTAG_MASK     0xff
 
+#define QDMA_RX_RING_0            0
 #define QDMA_RX_RING_1            1
 #define QDMA_MAX_TX_FRAME         65536
 
@@ -463,7 +464,14 @@ static void airoha_qdma_tx_complete(AirohaQdmaState *q, int qid,
         thr = 1;
     }
 
-    entry = ((uint32_t)(qid & 0x1f) << 16) | (index & 0xffff);
+    /*
+     * Mark completion entries valid in the upper reserved field.  The Linux
+     * driver decodes ring/descriptor from bits 20:0 and treats 0xff as an
+     * empty-slot sentinel, so a raw ring0/index255 entry would otherwise be
+     * mistaken for an unused slot and permanently stall TX completion.
+     */
+    entry = BIT(31) | ((uint32_t)(qid & 0x1f) << 16) |
+            (index & 0xffff);
     stl_le_p(&tmp, entry);
     if (eth_dma_write(base + (iq->wr % depth) * 4, &tmp, 4) != MEMTX_OK) {
         return;
@@ -675,7 +683,7 @@ static void airoha_qdma_write(void *opaque, hwaddr addr,
         return;
     }
 
-    if (addr >= 0x0100 && addr < 0x0b00) {
+    if (addr >= 0x0100 && addr < 0x0200) {
         int qid = (addr - 0x0100) >> 5;
         uint32_t reg = (addr - 0x0100) & 0x1f;
         if (qid < AIROHA_ETH_NUM_TX_RINGS) {
@@ -685,7 +693,7 @@ static void airoha_qdma_write(void *opaque, hwaddr addr,
                 return;
             }
         }
-    } else if (addr >= 0x0b00 && addr < 0x0f00) {
+    } else if (addr >= 0x0b00 && addr < 0x0e00) {
         int qid = 8 + ((addr - 0x0b00) >> 5);
         uint32_t reg = (addr - 0x0b00) & 0x1f;
         if (qid < AIROHA_ETH_NUM_TX_RINGS) {
@@ -835,7 +843,7 @@ static ssize_t airoha_eth_wan_receive(NetClientState *nc,
     AirohaEthState *s = qemu_get_nic_opaque(nc);
 
     if (s && size >= 14) {
-        airoha_eth_rx_deliver(s, 1, QDMA_RX_RING_1, GDM4_SRCPORT, false,
+        airoha_eth_rx_deliver(s, 1, QDMA_RX_RING_0, GDM4_SRCPORT, false,
                               buf, size);
     }
     return size;
