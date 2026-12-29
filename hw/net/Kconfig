@@ -65,6 +65,9 @@ config AIROHA_ETH
 config AIROHA_GSW
     bool
 
+config AIROHA_MT7992
+    bool
+
 config SMC91C111
     bool
 

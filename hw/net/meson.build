@@ -1,5 +1,6 @@
 system_ss.add(when: 'CONFIG_AIROHA_ETH', if_true: files('airoha-eth.c'))
 system_ss.add(when: 'CONFIG_AIROHA_GSW', if_true: files('airoha-gsw.c'))
+system_ss.add(when: 'CONFIG_AIROHA_MT7992', if_true: files('mt7992_wifi.c'))
 system_ss.add(when: 'CONFIG_DP8393X', if_true: files('dp8393x.c'))
 system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_nic.c'))
 system_ss.add(when: 'CONFIG_NE2000_COMMON', if_true: files('ne2000.c'))

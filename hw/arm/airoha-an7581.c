@@ -18,6 +18,7 @@
 #include "hw/core/cpu.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/unimp.h"
+#include "hw/net/mt7992_wifi.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
@@ -297,6 +298,9 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
         static const char *const pcie_paths[AIROHA_AN7581_NUM_PCIE] = {
             "0000:00", "0001:00", "0002:00",
         };
+        static const char *const pcie_cards[AIROHA_AN7581_NUM_PCIE] = {
+            TYPE_MT7992_WIFI, TYPE_MT7992_WIFI, NULL,
+        };
 
         for (size_t j = 0; j < AIROHA_AN7581_NUM_PCIE; j++) {
             DeviceState *pdev = DEVICE(&s->pcie[j]);
@@ -304,6 +308,9 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
             qdev_prop_set_uint64(pdev, "mem-base", pcie_mem_bases[j]);
             qdev_prop_set_uint64(pdev, "mem-size", 0x4000000);
             qdev_prop_set_string(pdev, "bus-path", pcie_paths[j]);
+            if (pcie_cards[j]) {
+                qdev_prop_set_string(pdev, "card", pcie_cards[j]);
+            }
             qdev_prop_set_uint8(pdev, "chassis", j + 1);
             if (!sysbus_realize(SYS_BUS_DEVICE(pdev), errp)) {
                 return;

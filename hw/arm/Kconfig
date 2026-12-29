@@ -630,6 +630,7 @@ config AIROHA_AN7581
     select AIROHA_WDT
     select AIROHA_ETH
     select AIROHA_GSW
+    select AIROHA_MT7992
     select PCI
     select PCI_EXPRESS
     select MSI_NONBROKEN

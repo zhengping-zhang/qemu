@@ -5,10 +5,11 @@
  * (pcie-mediatek-gen3) for the unmodified Linux driver to bring the link up
  * and enumerate the bus: reset/link status, configuration TLPs through
  * CFGNUM + the 0x1000 window, INTx and MSI capture.  A QEMU generic PCIe
- * root port is used as the RC and a small placeholder PCIe device occupies
- * the slot so that the controller can report link up without a real Wi-Fi
- * card model.  Address translation tables are not modelled: the DT ranges
- * map PCI addresses 1:1 to CPU addresses.
+ * root port is used as the RC; the slot contains the card named by the
+ * "card" property (the AN7581 machine attaches an MT7992 Wi-Fi endpoint on
+ * pcie0/pcie1, while a small placeholder device remains the fallback).
+ * Address translation tables are not modelled: the DT ranges map PCI
+ * addresses 1:1 to CPU addresses.
  *
  * The PHY model maps the six register windows referenced by the EN7581 PCIe
  * PHY driver and stores the analogue/SerDes programming writes.  It exists
