@@ -777,6 +777,7 @@ F: include/hw/ssi/spi-nand.h
 F: include/hw/watchdog/airoha-wdt.h
 F: docs/system/arm/airoha-an7581.rst
 F: tests/qtest/airoha-an7581-test.c
+F: tests/qtest/airoha-ppe-test.c
 
 Allwinner-a10
 M: Peter Maydell <peter.maydell@linaro.org>

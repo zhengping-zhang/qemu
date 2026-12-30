@@ -72,6 +72,72 @@ policies are not modelled.
 Use ``-M airoha-an7581,i2c-eeprom=on`` to attach a 256-byte EEPROM at I2C
 address ``0x50``. The two masters have independent SCU reset lines.
 
+PPE flow processing
+-------------------
+
+The FE includes two PPE engines with independent 8192-entry SRAM banks.
+The RAM request/data windows transfer 80-byte FOE entries, including the
+global SRAM indices used by the Linux ``airoha_ppe`` driver. INIT clears
+the selected bank. Update SRAM retains independently addressed SMAC and
+tunnel-address words. DRAM entries reside at the programmed table DMA
+base and remain directly accessible by the guest. Invalid DMA accesses
+punt the packet instead of reporting a successful offload.
+
+PPE processing is selected by the GDM unicast forwarding destination
+(PSE port 4 or 8) and the selected PPE enable and IPv4 NAPT bits. Plain
+unicast IPv4 TCP/UDP packets can learn unbound entries. QDMA RX metadata
+contains the FOE index and CPU reason 0x0e, or 0x0f once the configured
+packet threshold is reached. Software can then commit a bound entry via
+the RAM window or guest DRAM. A bound entry rewrites source/destination
+MAC addresses, IPv4 addresses and TCP/UDP ports, optionally decrements
+TTL, remarks DSCP while preserving ECN, and updates checksums. An IPv4
+UDP zero checksum stays disabled. GDM1 switch egress supports the plain
+DSA port-mask encoding for LAN1..4; GDM4 transmits to ``model=wan0``.
+
+The model validates IPv4 and transport lengths/checksums and punts
+fragments, IP options, TCP SYN/FIN/RST, TTL exhaustion and unsupported
+actions to the existing CPU path. Configured IPv4/L4 checksum-error drop,
+TTL-zero drop and CPU-reason masks are honored. VLAN, PPPoE, IPv6,
+tunnels, DPI, WiFi/NPU destinations and the GDM2 loopback egress path
+are unsupported. Their bindings must not be used to validate offload.
+Unsupported cases use the model's generic CPU fallback reason 0x16;
+individual hardware exception codes are not reproduced.
+
+Lookup uses a bounded linear scan of the enabled table sizes, not the
+silicon hash/collision algorithm. SRAM bank 0, SRAM bank 1 and DRAM have
+global FOE index ranges 0..8191, 8192..16383 and 16384..32767. Learning
+uses the first free entry and supports search-miss mode 3. The bind-rate
+field is treated as a per-flow packet threshold, not a packet-rate time
+window. Dynamic UDP/TCP and unbound entries expire lazily on lookup or
+SRAM readback; static entries do not age. FE time advances on the virtual
+clock with the selected 1-second or 100-millisecond tick. Keepalive
+generation, FIN-state transitions, counters in NPU-owned flow-stat memory,
+dual-direction RAM writes and nonzero RAM sub-entry offsets are not
+implemented. The default PPE enable is clear to preserve CPU forwarding
+until software explicitly configures the engine.
+
+The unmodified upstream driver can read the modeled SRAM through
+``/sys/kernel/debug/ppe/entries`` and ``/sys/kernel/debug/ppe/bind``.
+Its TC/nft offload setup also requires ``airoha_npu`` firmware services;
+the board does not emulate these services or retain the NPU DT provider.
+PPE packet tests therefore do not imply that automatic upstream nft/TC
+offload activation works. Guest debugfs flow statistics can stay zero
+because their NPU provider is absent.
+
+For host-side observability, QMP exposes the read-only JSON string
+property ``ppe-stats`` on ``/machine/soc/eth``. Each engine reports
+``hits``, ``bytes``, ``learned``, ``cpu``, ``dropped``, ``aged`` and
+``dma_errors``. These diagnostic counters reset with FE and are separate
+from silicon accounting/meter registers. For example::
+
+  {"execute":"qom-get","arguments":{
+    "path":"/machine/soc/eth","property":"ppe-stats"}}
+
+Enable ``-trace 'airoha_ppe_*'`` to observe flow learning, forwarding and
+CPU reasons. The socket-backed PPE qtests exercise both directions
+between LAN and WAN, exact rewritten frames, SRAM and DRAM bindings,
+learning followed by software binding, aging and error fallbacks.
+
 Limits
 ------
 
@@ -100,6 +166,9 @@ Configure QEMU with tests enabled, then run::
   ninja -C build-master qemu-system-aarch64 tests/qtest/airoha-an7581-test
   QTEST_QEMU_BINARY="$PWD/build-master/qemu-system-aarch64" \
     build-master/tests/qtest/airoha-an7581-test
+  ninja -C build-master tests/qtest/airoha-ppe-test
+  QTEST_QEMU_BINARY="$PWD/build-master/qemu-system-aarch64" \
+    build-master/tests/qtest/airoha-ppe-test
 
 The qtests cover virtual-clock continuity, reset lines and byte enables,
 I2C transactions, DMA ownership and failures, queue backpressure and

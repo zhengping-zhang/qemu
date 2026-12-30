@@ -8,8 +8,8 @@
  *   - RX descriptor rings (32 rings per QDMA)
  *   - GDM1 connected to the switch CPU port (port 6)
  *
- * PPE/NPU offload and QoS are deliberately not modelled; frames are
- * passed between the QDMA rings and the switch CPU port in software.
+ * IPv4 PPE flow processing is implemented in airoha-ppe.c. NPU firmware
+ * execution and QoS scheduling are not modelled.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -32,8 +32,6 @@
 #define QDMA_MMIO_SIZE      0x2000
 
 #define FE_REG_MC_VLAN_CFG        0x2104
-#define FE_REG_PPE1_RAM_CTRL      (0x0c00 + 0x31c)
-#define FE_REG_PPE2_RAM_CTRL      (0x1c00 + 0x31c)
 
 #define QDMA_DESC_WORDS           8
 #define QDMA_DESC_SIZE            (QDMA_DESC_WORDS * 4)
@@ -392,6 +390,18 @@ static void airoha_eth_wan_tx(AirohaEthState *s, const uint8_t *buf,
         return;
     }
     qemu_send_packet(nc, buf, len);
+}
+
+void airoha_eth_ppe_transmit(AirohaEthState *s, unsigned port,
+                             const uint8_t *buf, size_t len, uint16_t tag)
+{
+    if (port == 9) {
+        airoha_eth_mib_count(s, GDM4_MIB_BASE, true, buf, len);
+        airoha_eth_wan_tx(s, buf, len);
+    } else if (port == 1 && s->gsw) {
+        airoha_eth_mib_count(s, GDM1_MIB_BASE, true, buf, len);
+        airoha_gsw_tx_from_cpu(s->gsw, buf, len, tag);
+    }
 }
 
 static void eth_tx_sink(AirohaEthState *s, int qdma_id, uint32_t msg1,
@@ -979,7 +989,8 @@ static const MemoryRegionOps airoha_qdma_ops = {
 
 static void airoha_eth_rx_deliver(AirohaEthState *s, int qdma_id, int qid,
                                   uint32_t sport, bool dsa,
-                                  const uint8_t *buf, size_t len)
+                                  const uint8_t *buf, size_t len,
+                                  const AirohaPpeCpu *ppe_cpu)
 {
     AirohaQdmaState *q;
     uint32_t base, ndesc, cpu, dma, idx;
@@ -1048,6 +1059,10 @@ static void airoha_eth_rx_deliver(AirohaEthState *s, int qdma_id, int qid,
         msg0 = 0;
         msg1 = (sport << 21) | 0xffffu;
     }
+    if (ppe_cpu->valid) {
+        msg1 = (sport << 21) | ((uint32_t)ppe_cpu->reason << 16) |
+               ppe_cpu->index;
+    }
     stl_le_p(&dwords[4], msg0);
     stl_le_p(&dwords[5], msg1);
     stl_le_p(&dwords[6], 0);
@@ -1069,10 +1084,47 @@ static void airoha_eth_rx_deliver(AirohaEthState *s, int qdma_id, int qid,
     airoha_qdma_update_irq(q);
 }
 
+static void airoha_eth_ingress(AirohaEthState *s, bool dsa,
+                               const uint8_t *buf, size_t len)
+{
+    AirohaPpeCpu cpu = { 0 };
+    uint32_t fwd;
+    unsigned dest;
+
+    if (device_is_in_reset(DEVICE(s)) || len < 14) {
+        return;
+    }
+    fwd = s->fe_regs[(dsa ? 0x500 : 0x2500) / 4];
+    dest = (fwd >> ((buf[0] & 1) ? 4 : 12)) & 15;
+    if (dest == 4 || dest == 8) {
+        g_autofree uint8_t *frame = NULL;
+        const uint8_t *input = buf;
+        size_t input_len = len;
+
+        /* The switch inserts its RX special tag before the EtherType. */
+        if (dsa && len >= 18 && buf[12] == 0 && buf[13] < 7 &&
+            buf[14] == 0 && buf[15] == 0) {
+            frame = g_malloc(len - 4);
+            memcpy(frame, buf, 12);
+            memcpy(frame + 12, buf + 16, len - 16);
+            input = frame;
+            input_len -= 4;
+        }
+        if (airoha_ppe_receive(s, dest == 8, input, input_len, &cpu)) {
+            airoha_eth_mib_count(s, dsa ? GDM1_MIB_BASE : GDM4_MIB_BASE,
+                                 false, input, input_len);
+            return;
+        }
+    }
+    airoha_eth_rx_deliver(s, dsa ? 0 : 1,
+                          dsa ? QDMA_RX_RING_1 : QDMA_RX_RING_0,
+                          dsa ? 0x10 : GDM4_SRCPORT, dsa, buf, len, &cpu);
+}
+
 void airoha_eth_receive_frame(AirohaEthState *s, const uint8_t *buf,
                               size_t len)
 {
-    airoha_eth_rx_deliver(s, 0, QDMA_RX_RING_1, 0x10, true, buf, len);
+    airoha_eth_ingress(s, true, buf, len);
 }
 
 bool airoha_eth_wan_link_up(AirohaEthState *s)
@@ -1092,8 +1144,7 @@ static ssize_t airoha_eth_wan_receive(NetClientState *nc,
     AirohaEthState *s = qemu_get_nic_opaque(nc);
 
     if (s && size >= 14) {
-        airoha_eth_rx_deliver(s, 1, QDMA_RX_RING_0, GDM4_SRCPORT, false,
-                              buf, size);
+        airoha_eth_ingress(s, false, buf, size);
     }
     return size;
 }
@@ -1110,17 +1161,22 @@ static NetClientInfo net_airoha_eth_wan_info = {
 static void airoha_fe_reset(AirohaEthState *s)
 {
     memset(s->fe_regs, 0, sizeof(s->fe_regs));
+    airoha_ppe_reset(s);
 }
 
 static uint64_t airoha_fe_read(void *opaque, hwaddr addr, unsigned size)
 {
     AirohaEthState *s = opaque;
+    uint32_t v;
 
     if (size != 4 || (addr & 3) || addr + 4 > FE_MMIO_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "airoha-eth: bad FE read @0x%" HWADDR_PRIx
                       " size %u\n", addr, size);
         return 0;
+    }
+    if (airoha_ppe_read(s, addr, &v)) {
+        return v;
     }
     return s->fe_regs[addr / 4];
 }
@@ -1144,11 +1200,10 @@ static void airoha_fe_write(void *opaque, hwaddr addr,
         s->fe_regs[addr / 4] = v | BIT(31);
         return;
     }
-    if (addr == FE_REG_PPE1_RAM_CTRL || addr == FE_REG_PPE2_RAM_CTRL) {
-        if (v & BIT(0)) { /* update request */
-            v |= BIT(31); /* ack done */
-        }
-        s->fe_regs[addr / 4] = v;
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+    if (airoha_ppe_write(s, addr, v)) {
         return;
     }
 
@@ -1193,6 +1248,8 @@ static void airoha_eth_init(Object *obj)
     AirohaEthState *s = AIROHA_ETH(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     int i;
+
+    airoha_ppe_init(s);
 
     memory_region_init_io(&s->fe_iomem, obj, &airoha_fe_ops, s,
                           TYPE_AIROHA_ETH ".fe", FE_MMIO_SIZE);
@@ -1247,6 +1304,8 @@ static void airoha_eth_unrealize(DeviceState *dev)
 static void airoha_eth_finalize(Object *obj)
 {
     AirohaEthState *s = AIROHA_ETH(obj);
+
+    g_free(s->ppe);
 
     for (int i = 0; i < AIROHA_ETH_NUM_QDMA; i++) {
         AirohaQdmaState *q = &s->qdma[i];

@@ -1,5 +1,10 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# airoha-ppe.c
+airoha_ppe_learn(unsigned ppe, unsigned index, uint32_t src, uint32_t dst, uint32_t ports) "ppe=%u index=%u src=0x%08x dst=0x%08x ports=0x%08x"
+airoha_ppe_hit(unsigned ppe, unsigned index, unsigned port, size_t len) "ppe=%u index=%u port=%u bytes=%zu"
+airoha_ppe_cpu(unsigned ppe, unsigned index, unsigned reason) "ppe=%u index=%u reason=0x%x"
+
 # allwinner-sun8i-emac.c
 allwinner_sun8i_emac_mii_write_reg(uint32_t reg, uint32_t value) "MII write: reg=0x%" PRIx32 " value=0x%" PRIx32
 allwinner_sun8i_emac_mii_read_reg(uint32_t reg, uint32_t value) "MII read: reg=0x%" PRIx32 " value=0x%" PRIx32

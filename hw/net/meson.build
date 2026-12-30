@@ -1,4 +1,4 @@
-system_ss.add(when: 'CONFIG_AIROHA_ETH', if_true: files('airoha-eth.c'))
+system_ss.add(when: 'CONFIG_AIROHA_ETH', if_true: files('airoha-eth.c', 'airoha-ppe.c'))
 system_ss.add(when: 'CONFIG_AIROHA_GSW', if_true: files('airoha-gsw.c'))
 system_ss.add(when: 'CONFIG_AIROHA_PCS', if_true: files('airoha-pcs.c'))
 system_ss.add(when: 'CONFIG_AIROHA_AS21XXX_PHY', if_true: files('as21xxx-phy.c'))
