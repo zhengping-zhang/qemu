@@ -36,6 +36,8 @@
 #define SM0CTL0_SDA_STATE       BIT(2)
 #define SM0CTL0_EN              BIT(1)
 #define SM0CTL0_SCL_STRETCH     BIT(0)
+#define SM0CTL0_RO             (BIT(15) | BIT(4) | BIT(3) | BIT(2))
+#define SM0CTL0_RW             (BIT(31) | (0xfff << 16) | (3 << 12) | 3)
 
 #define SM0CTL1_TRI             BIT(0)
 #define SM0CTL1_MODE_MASK       (0x7 << 4)
@@ -67,6 +69,12 @@ static void i2c_exec_command(AirohaI2cState *s, uint32_t val)
     uint32_t page_len = ((val >> SM0CTL1_PGLEN_SHIFT) & 0x7) + 1;
     uint32_t ack = 0;
     uint32_t out;
+
+    if (!(i2c_reg_read32(s, REG_SM0CTL0) & SM0CTL0_EN)) {
+        i2c_reg_write32(s, REG_SM0CTL1, val &
+                        ~(SM0CTL1_TRI | SM0CTL1_ACK_MASK));
+        return;
+    }
 
     switch (mode) {
     case SM0CTL1_MODE_START:
@@ -156,6 +164,7 @@ static void i2c_exec_command(AirohaI2cState *s, uint32_t val)
     out = (val & ~(SM0CTL1_TRI | SM0CTL1_ACK_MASK)) |
           (ack << SM0CTL1_ACK_SHIFT);
     i2c_reg_write32(s, REG_SM0CTL1, out);
+    i2c_reg_write32(s, REG_PINTST, 1);
 }
 
 static uint64_t airoha_i2c_read(void *opaque, hwaddr addr, unsigned size)
@@ -170,18 +179,14 @@ static uint64_t airoha_i2c_read(void *opaque, hwaddr addr, unsigned size)
         return 0;
     }
 
-    if (size == 4 && !(addr & 3)) {
-        switch (addr) {
-        case REG_SM0CTL0:
-            return i2c_reg_read32(s, addr) |
-                   SM0CTL0_SCL_STATE | SM0CTL0_SDA_STATE;
-        default:
-            return i2c_reg_read32(s, addr);
-        }
-    }
-
     for (unsigned i = 0; i < size; i++) {
-        val |= (uint64_t)s->regs[addr + i] << (8 * i);
+        hwaddr off = addr + i;
+        uint32_t reg = i2c_reg_read32(s, off & ~3);
+
+        if ((off & ~3) == REG_SM0CTL0) {
+            reg = (reg & ~SM0CTL0_RO) | 0x800c;
+        }
+        val |= (uint64_t)((reg >> ((off & 3) * 8)) & 0xff) << (8 * i);
     }
     return val;
 }
@@ -190,6 +195,10 @@ static void airoha_i2c_write(void *opaque, hwaddr addr, uint64_t value,
                              unsigned size)
 {
     AirohaI2cState *s = AIROHA_I2C(opaque);
+
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
 
     if (addr + size > AIROHA_I2C_MMIO_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -203,20 +212,28 @@ static void airoha_i2c_write(void *opaque, hwaddr addr, uint64_t value,
 
         switch (addr) {
         case REG_SM0CTL0:
-            i2c_reg_write32(s, addr, val);
+            if (!(val & SM0CTL0_EN) && s->transfer_active) {
+                i2c_end_transfer(s->bus);
+                s->transfer_active = false;
+                s->need_addr = false;
+                s->read_dir = false;
+            }
+            i2c_reg_write32(s, addr, (val & SM0CTL0_RW) | 0x800c);
             return;
         case REG_SM0CTL1:
             if (val & SM0CTL1_TRI) {
                 i2c_exec_command(s, val);
             } else {
-                i2c_reg_write32(s, addr, val);
+                i2c_reg_write32(s, addr,
+                                (val & ~SM0CTL1_ACK_MASK) |
+                                (i2c_reg_read32(s, addr) & SM0CTL1_ACK_MASK));
             }
             return;
         case REG_PINTCL:
-        case REG_PINTST:
-            /* W1C interrupt status bits. */
             i2c_reg_write32(s, REG_PINTST,
-                            i2c_reg_read32(s, REG_PINTST) & ~val);
+                            i2c_reg_read32(s, REG_PINTST) & ~(val & 1));
+            return;
+        case REG_PINTST:
             return;
         default:
             i2c_reg_write32(s, addr, val);
@@ -224,8 +241,18 @@ static void airoha_i2c_write(void *opaque, hwaddr addr, uint64_t value,
         }
     }
 
-    for (unsigned i = 0; i < size; i++) {
-        s->regs[addr + i] = value >> (8 * i);
+    /* Apply byte enables through the same register semantics. */
+    {
+        hwaddr base = addr & ~3;
+        unsigned shift = (addr & 3) * 8;
+        uint32_t mask = ((1ULL << (size * 8)) - 1) << shift;
+        uint32_t old = i2c_reg_read32(s, base);
+        uint32_t val = value << shift;
+
+        if (base != REG_PINTCL) {
+            val = (old & ~mask) | (val & mask);
+        }
+        airoha_i2c_write(s, base, val, 4);
     }
 }
 
@@ -247,6 +274,7 @@ static void airoha_i2c_reset(DeviceState *dev)
         i2c_end_transfer(s->bus);
     }
     memset(s->regs, 0, sizeof(s->regs));
+    i2c_reg_write32(s, REG_SM0CTL0, 0x800c);
     s->transfer_active = false;
     s->need_addr = false;
     s->read_dir = false;

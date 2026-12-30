@@ -163,6 +163,7 @@ static void snfi_exec_fifo_op(AirohaSnfiState *s)
         snfi_set_cs(s, false);
         break;
     case SNAND_FIFO_TX_BUSWIDTH_SINGLE:
+    case 0x11: /* Single-bit feature-address phase used by prplOS. */
     case SNAND_FIFO_TX_BUSWIDTH_DUAL:
     case SNAND_FIFO_TX_BUSWIDTH_QUAD:
         s->tx_left = len;
@@ -214,8 +215,11 @@ static void snfi_do_dma_read(AirohaSnfiState *s)
     snfi_set_cs(s, false);
 
     if (len) {
-        dma_memory_write(&address_space_memory, dma_addr, buf, len,
-                         MEMTXATTRS_UNSPECIFIED);
+        if (dma_memory_write(&address_space_memory, dma_addr, buf, len,
+                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "airoha-snfi: DMA write failed\n");
+            return;
+        }
     }
 
     snfi_reg_write32(s->nfi_regs, REG_SPI_NFI_SNF_STA_CTL1,
@@ -244,8 +248,11 @@ static void snfi_do_dma_write(AirohaSnfiState *s)
     uint32_t i;
 
     if (len) {
-        dma_memory_read(&address_space_memory, dma_addr, buf, len,
-                        MEMTXATTRS_UNSPECIFIED);
+        if (dma_memory_read(&address_space_memory, dma_addr, buf, len,
+                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "airoha-snfi: DMA read failed\n");
+            return;
+        }
     }
 
     snfi_set_cs(s, true);
@@ -281,6 +288,9 @@ static uint64_t snfi_ctrl_read(void *opaque, hwaddr addr, unsigned size)
 
     if (size == 4 && !(addr & 3)) {
         switch (addr) {
+        case REG_SPI_CTRL_OPFIFO_WR:
+        case REG_SPI_CTRL_DFIFO_RD:
+            return 0; /* command strobes */
         case REG_SPI_CTRL_RDCTL_FSM:
             return 0;
         case REG_SPI_CTRL_OPFIFO_EMPTY:
@@ -314,6 +324,23 @@ static void snfi_ctrl_write(void *opaque, hwaddr addr, uint64_t value,
 {
     AirohaSnfiState *s = AIROHA_SNFI(opaque);
 
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
+    if (size < 4) {
+        hwaddr base = addr & ~3;
+        unsigned shift = (addr & 3) * 8;
+        uint32_t mask = ((1ULL << (size * 8)) - 1) << shift;
+        uint32_t old = snfi_reg_read32(s->ctrl_regs, base);
+
+        if (base == REG_SPI_CTRL_OPFIFO_WR || base == REG_SPI_CTRL_DFIFO_RD) {
+            old = 0;
+        }
+        snfi_ctrl_write(s, base, (old & ~mask) | ((value << shift) & mask), 4);
+        return;
+    }
+
     if (addr + size > AIROHA_SNFI_CTRL_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "airoha-snfi: ctrl write out of range 0x%" HWADDR_PRIx
@@ -329,7 +356,6 @@ static void snfi_ctrl_write(void *opaque, hwaddr addr, uint64_t value,
             snfi_reg_write32(s->ctrl_regs, addr, val);
             return;
         case REG_SPI_CTRL_OPFIFO_WR:
-            snfi_reg_write32(s->ctrl_regs, addr, val);
             if (val & SPI_CTRL_OPFIFO_WR) {
                 snfi_exec_fifo_op(s);
             }
@@ -369,12 +395,17 @@ static uint64_t snfi_nfi_read(void *opaque, hwaddr addr, unsigned size)
         return 0;
     }
 
-    if (size == 4 && !(addr & 3)) {
-        return snfi_reg_read32(s->nfi_regs, addr);
-    }
-
     for (unsigned i = 0; i < size; i++) {
         val |= (uint64_t)s->nfi_regs[addr + i] << (8 * i);
+    }
+    if (addr < REG_SPI_NFI_INTR + 4 && addr + size > REG_SPI_NFI_INTR) {
+        /* NFI_INTR is read-to-clear, unlike SNF_STA_CTL1's W1C bits. */
+        for (unsigned i = 0; i < size; i++) {
+            if (addr + i >= REG_SPI_NFI_INTR &&
+                addr + i < REG_SPI_NFI_INTR + 4) {
+                s->nfi_regs[addr + i] = 0;
+            }
+        }
     }
     return val;
 }
@@ -383,6 +414,26 @@ static void snfi_nfi_write(void *opaque, hwaddr addr, uint64_t value,
                            unsigned size)
 {
     AirohaSnfiState *s = AIROHA_SNFI(opaque);
+
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
+    if (size < 4) {
+        hwaddr base = addr & ~3;
+        unsigned shift = (addr & 3) * 8;
+        uint32_t mask = ((1ULL << (size * 8)) - 1) << shift;
+        uint32_t old = snfi_reg_read32(s->nfi_regs, base);
+
+        if (base == REG_SPI_NFI_INTR) {
+            return;
+        }
+        if (base == REG_SPI_NFI_SNF_STA_CTL1) {
+            old = 0;
+        }
+        snfi_nfi_write(s, base, (old & ~mask) | ((value << shift) & mask), 4);
+        return;
+    }
 
     if (addr + size > AIROHA_SNFI_NFI_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -416,8 +467,6 @@ static void snfi_nfi_write(void *opaque, hwaddr addr, uint64_t value,
             return;
         }
         case REG_SPI_NFI_INTR:
-            old = snfi_reg_read32(s->nfi_regs, REG_SPI_NFI_INTR);
-            snfi_reg_write32(s->nfi_regs, REG_SPI_NFI_INTR, old & ~val);
             return;
         case REG_SPI_NFI_SNF_STA_CTL1:
             old = snfi_reg_read32(s->nfi_regs, REG_SPI_NFI_SNF_STA_CTL1);
@@ -463,6 +512,8 @@ static void snfi_reset(DeviceState *dev)
 
     memset(s->ctrl_regs, 0, sizeof(s->ctrl_regs));
     memset(s->nfi_regs, 0, sizeof(s->nfi_regs));
+    snfi_reg_write32(s->nfi_regs, REG_SPI_NFI_CNFG, 0x20);
+    snfi_reg_write32(s->nfi_regs, REG_SPI_NFI_CMD, 0x45);
     s->tx_left = 0;
     s->rx_len = 0;
     s->rx_pos = 0;

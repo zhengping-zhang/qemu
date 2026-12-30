@@ -25,6 +25,7 @@
 #include "hw/sd/sd.h"
 #include "hw/ssi/spi-nand.h"
 #include "net/net.h"
+#include "migration/vmstate.h"
 #include "system/blockdev.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -97,6 +98,7 @@ static void airoha_an7581_init(Object *obj)
     s->scu.watchdog = &s->watchdog;
     s->watchdog.scu = &s->scu;
     s->watchdog.chip_scu = &s->chip_scu;
+    s->chip_scu.watchdog = &s->watchdog;
 
     s->eth.gsw = &s->gsw;
     s->gsw.eth = &s->eth;
@@ -407,12 +409,18 @@ static void airoha_an7581_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static const VMStateDescription vmstate_airoha_an7581 = {
+    .name = "airoha-an7581",
+    .unmigratable = true,
+};
+
 static void airoha_an7581_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = airoha_an7581_realize;
     dc->desc = "Airoha AN7581 SoC";
+    dc->vmsd = &vmstate_airoha_an7581;
 }
 
 static void airoha_nop_nodes_by_compatible(void *fdt, const char *compatible)

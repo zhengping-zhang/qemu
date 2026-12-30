@@ -603,6 +603,9 @@ static void gsw_mib_add32(AirohaGswState *s, int port, hwaddr offset,
 {
     hwaddr addr = SW_MIB_BASE + port * SW_MIB_PORT_STRIDE + offset;
 
+    if (!(s->regs[SW_MIB_CCR / 4] & BIT(31))) {
+        return;
+    }
     s->regs[addr / 4] += delta;
 }
 
@@ -613,6 +616,9 @@ static void gsw_mib_add64(AirohaGswState *s, int port, hwaddr offset,
     uint64_t val = ((uint64_t)s->regs[addr / 4 + 1] << 32) |
                    s->regs[addr / 4];
 
+    if (!(s->regs[SW_MIB_CCR / 4] & BIT(31))) {
+        return;
+    }
     val += delta;
     s->regs[addr / 4] = (uint32_t)val;
     s->regs[addr / 4 + 1] = (uint32_t)(val >> 32);
@@ -644,7 +650,9 @@ static void gsw_mib_count(AirohaGswState *s, int port, bool tx,
         offset = tx ? SW_MIB_TX_UNICAST : SW_MIB_RX_UNICAST;
     }
     gsw_mib_add32(s, port, offset, 1);
-    gsw_mib_add64(s, port, tx ? SW_MIB_TX_BYTES : SW_MIB_RX_BYTES, len);
+    if (s->regs[SW_MIB_CCR / 4] & BIT(tx ? 5 : 7)) {
+        gsw_mib_add64(s, port, tx ? SW_MIB_TX_BYTES : SW_MIB_RX_BYTES, len);
+    }
 }
 
 static void gsw_send_user(AirohaGswState *s, int port,
@@ -839,6 +847,9 @@ static void gsw_forward_from_user(AirohaGswState *s, int src,
 static void gsw_receive_user(AirohaGswState *s, int port,
                              const uint8_t *buf, size_t len)
 {
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
     if (port >= GSW_NIC_FIRST_PORT && port <= GSW_NIC_LAST_PORT) {
         gsw_mib_count(s, port, false, buf, len);
     }
@@ -854,7 +865,7 @@ void airoha_gsw_tx_from_cpu(AirohaGswState *s, const uint8_t *buf,
     uint16_t vid = 0;
     int dst;
 
-    if (!s || len < 14) {
+    if (!s || len < 14 || device_is_in_reset(DEVICE(s))) {
         return;
     }
     if ((lduw_be_p(buf + 12) == 0x8100 || lduw_be_p(buf + 12) == 0x88a8) &&
@@ -956,6 +967,10 @@ static void gsw_mmio_write(void *opaque, hwaddr addr,
     AirohaGswState *s = opaque;
     uint32_t v = value;
 
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
     if (size != 4 || (addr & 3) || addr + 4 > GSW_MMIO_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "airoha-gsw: bad write @0x%" HWADDR_PRIx
@@ -998,12 +1013,19 @@ static void gsw_mmio_write(void *opaque, hwaddr addr,
         }
         return;
     case SW_MIB_CCR:
-        /* CCR_MIB_FLUSH without CCR_MIB_ENABLE clears the MIB counters. */
         if (!(v & BIT(31))) {
             memset(&s->regs[SW_MIB_BASE / 4], 0,
                    GSW_NUM_PORTS * SW_MIB_PORT_STRIDE);
+        } else {
+            for (int i = 0; i < GSW_NUM_PORTS; i++) {
+                if (v & BIT(16 + i)) {
+                    memset(&s->regs[(SW_MIB_BASE +
+                                    i * SW_MIB_PORT_STRIDE) / 4],
+                           0, SW_MIB_PORT_STRIDE);
+                }
+            }
         }
-        s->regs[addr / 4] = v;
+        s->regs[addr / 4] = v & ~(0xff << 16);
         return;
     case 0x7ffc:
     case 0x781c:
@@ -1098,6 +1120,7 @@ static void airoha_gsw_reset_state(AirohaGswState *s)
     int i;
 
     memset(s->regs, 0, sizeof(s->regs));
+    s->regs[SW_MIB_CCR / 4] = 0x800000f0;
     memset(s->vlan_va1, 0, sizeof(s->vlan_va1));
     memset(s->vlan_va2, 0, sizeof(s->vlan_va2));
     memset(s->vlan_valid, 0, sizeof(s->vlan_valid));

@@ -262,6 +262,11 @@ static void airoha_pcie_write(void *opaque, hwaddr off,
     }
 
     switch (off) {
+    case PCIE_RST_CTRL:
+        /* ResetBRG is a command and clears when the reset has completed. */
+        /* Internal registers and live endpoint interrupt levels survive it. */
+        s->r[off / 4] = val & ~BIT(2);
+        return;
     case PCIE_INT_STATUS:
         /* INTx follows the input level; MSI status is in the MSI sets. */
         return;
@@ -292,6 +297,7 @@ static const MemoryRegionOps airoha_pcie_ops = {
 static void airoha_pcie_reset_state(AirohaPcieState *s)
 {
     memset(s->r, 0, sizeof(s->r));
+    s->r[PCIE_RST_CTRL / 4] = 0x8708;
     memset(s->msi_status, 0, sizeof(s->msi_status));
     s->intx = 0;
     airoha_pcie_update_irq(s);

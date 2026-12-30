@@ -66,6 +66,7 @@
 
 /* RSTCTRL2 bits for modelled devices */
 #define SCU_RST2_EMMC            BIT(25)
+#define SCU_RST2_I2C2            BIT(6)
 
 /* chip SCU clock source/divider and gating registers */
 #define CHIP_SCU_GSW_CLK_DIV_SEL     0x1b4
@@ -125,6 +126,11 @@ void airoha_syscon_update_bits(AirohaSysconState *s, hwaddr offset,
     stl_le_p(s->regs + offset, (old & ~mask) | (value & mask));
 }
 
+static void airoha_syscon_apply_reset1(AirohaSysconState *s,
+                                      uint32_t old, uint32_t val);
+static void airoha_syscon_apply_reset2(AirohaSysconState *s,
+                                      uint32_t old, uint32_t val);
+
 static void airoha_syscon_reset(DeviceState *dev)
 {
     AirohaSysconState *s = AIROHA_SYSCON(dev);
@@ -137,6 +143,12 @@ static void airoha_syscon_reset(DeviceState *dev)
     if (s->variant == AIROHA_SYSCON_SCU && s->regs &&
         SCU_PMC + sizeof(uint32_t) <= s->size) {
         wdog_reset = ldl_le_p(s->regs + SCU_PMC) & SCU_PMC_WDOG_RST;
+    }
+
+    if (s->variant == AIROHA_SYSCON_SCU && s->regs &&
+        s->size >= SCU_RST_CTRL1 + 4) {
+        airoha_syscon_apply_reset1(s, ldl_le_p(s->regs + SCU_RST_CTRL1), 0);
+        airoha_syscon_apply_reset2(s, ldl_le_p(s->regs + SCU_RST_CTRL2), 0);
     }
 
     memset(s->regs, 0, s->size);
@@ -253,48 +265,46 @@ static uint64_t airoha_syscon_read(void *opaque, hwaddr addr, unsigned size)
     return value;
 }
 
+static void airoha_syscon_reset_line(DeviceState *dev, bool old, bool val)
+{
+    if (!dev || old == val) {
+        return;
+    }
+    if (val) {
+        resettable_assert_reset(OBJECT(dev), RESET_TYPE_COLD);
+    } else {
+        resettable_release_reset(OBJECT(dev), RESET_TYPE_COLD);
+    }
+}
+
 static void airoha_syscon_apply_reset1(AirohaSysconState *s,
                                        uint32_t old, uint32_t val)
 {
-    uint32_t asserted = val & ~old;
-
     /* Reset bits are hold-in-reset: 1 asserts, 0 deasserts. */
-    if ((asserted & SCU_RST1_TIMER) && s->watchdog) {
-        device_cold_reset(DEVICE(s->watchdog));
-    }
-    if ((asserted & SCU_RST1_UART) && s->uart) {
-        device_cold_reset(DEVICE(s->uart));
-    }
-    if ((asserted & SCU_RST1_GPIO) && s->sysctrl) {
-        device_cold_reset(DEVICE(s->sysctrl));
-    }
-    if ((asserted & (SCU_RST1_FE | SCU_RST1_FE_PDMA | SCU_RST1_FE_QDMA)) &&
-        s->eth) {
-        device_cold_reset(DEVICE(s->eth));
-    }
-    if ((asserted & SCU_RST1_GSW) && s->gsw) {
-        device_cold_reset(DEVICE(s->gsw));
-    }
-    if (asserted & SCU_RST1_I2C_MASTER) {
-        for (size_t i = 0; i < ARRAY_SIZE(s->i2c); i++) {
-            if (s->i2c[i]) {
-                device_cold_reset(DEVICE(s->i2c[i]));
-            }
-        }
-    }
-    if ((asserted & SCU_RST1_SFC) && s->snfi) {
-        device_cold_reset(DEVICE(s->snfi));
-    }
+    uint32_t fe_mask = SCU_RST1_FE | SCU_RST1_FE_PDMA | SCU_RST1_FE_QDMA;
+
+    airoha_syscon_reset_line(DEVICE(s->watchdog), old & SCU_RST1_TIMER,
+                            val & SCU_RST1_TIMER);
+    airoha_syscon_reset_line(DEVICE(s->uart), old & SCU_RST1_UART,
+                            val & SCU_RST1_UART);
+    airoha_syscon_reset_line(DEVICE(s->sysctrl), old & SCU_RST1_GPIO,
+                            val & SCU_RST1_GPIO);
+    airoha_syscon_reset_line(DEVICE(s->eth), old & fe_mask, val & fe_mask);
+    airoha_syscon_reset_line(DEVICE(s->gsw), old & SCU_RST1_GSW,
+                            val & SCU_RST1_GSW);
+    airoha_syscon_reset_line(DEVICE(s->i2c[0]), old & SCU_RST1_I2C_MASTER,
+                            val & SCU_RST1_I2C_MASTER);
+    airoha_syscon_reset_line(DEVICE(s->snfi), old & SCU_RST1_SFC,
+                            val & SCU_RST1_SFC);
 }
 
 static void airoha_syscon_apply_reset2(AirohaSysconState *s,
                                        uint32_t old, uint32_t val)
 {
-    uint32_t asserted = val & ~old;
-
-    if ((asserted & SCU_RST2_EMMC) && s->msdc) {
-        device_cold_reset(DEVICE(s->msdc));
-    }
+    airoha_syscon_reset_line(DEVICE(s->msdc), old & SCU_RST2_EMMC,
+                            val & SCU_RST2_EMMC);
+    airoha_syscon_reset_line(DEVICE(s->i2c[1]), old & SCU_RST2_I2C2,
+                            val & SCU_RST2_I2C2);
 }
 
 static void airoha_syscon_write(void *opaque, hwaddr addr,
@@ -302,11 +312,33 @@ static void airoha_syscon_write(void *opaque, hwaddr addr,
 {
     AirohaSysconState *s = opaque;
 
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
     if (addr + size > s->size) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "%s: write out of range offset 0x%" HWADDR_PRIx
                       " size %u value 0x%" PRIx64 "\n",
                       DEVICE(s)->canonical_path, addr, size, value);
+        return;
+    }
+
+    if (size < 4) {
+        hwaddr base = addr & ~3;
+        unsigned shift = (addr & 3) * 8;
+        uint32_t mask = ((1ULL << (size * 8)) - 1) << shift;
+        uint32_t old = ldl_le_p(s->regs + base);
+
+        if (s->variant == AIROHA_SYSCON_SCU && base == SCU_PMC) {
+            old &= ~SCU_PMC_W1C_BITS;
+        }
+        if (s->variant == AIROHA_SYSCON_SYSCTRL &&
+            (base == SYSCTRL_GPIO_INT0 || base == SYSCTRL_GPIO_INT1)) {
+            old = 0;
+        }
+        airoha_syscon_write(s, base,
+                            (old & ~mask) | ((value << shift) & mask), 4);
         return;
     }
 
@@ -363,6 +395,11 @@ static void airoha_syscon_write(void *opaque, hwaddr addr,
 
     for (unsigned i = 0; i < size; i++) {
         s->regs[addr + i] = value >> (8 * i);
+    }
+    if (s->variant == AIROHA_SYSCON_CHIP_SCU && s->watchdog &&
+        addr < CHIP_SCU_BUS_CLK_DIV_SEL + 4 &&
+        addr + size > CHIP_SCU_BUS_CLK_DIV_SEL) {
+        airoha_wdt_clock_changed(s->watchdog);
     }
 }
 

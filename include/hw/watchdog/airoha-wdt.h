@@ -33,7 +33,11 @@ struct AirohaWdtState {
     uint32_t cur;
     uint32_t threshold;
     uint32_t reload;
+    uint32_t start_count;
+    uint64_t tick_freq;
     int64_t start_ns;
 };
+
+void airoha_wdt_clock_changed(AirohaWdtState *s);
 
 #endif /* HW_WATCHDOG_AIROHA_WDT_H */

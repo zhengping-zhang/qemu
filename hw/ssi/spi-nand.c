@@ -92,14 +92,19 @@ static uint64_t storage_size(SpiNandState *s)
     return (uint64_t)raw_page_size(s) * s->pages_per_block * s->blocks;
 }
 
-static void spinand_flush_range(SpiNandState *s, uint64_t off, uint64_t len)
+static bool spinand_write_range(SpiNandState *s, uint64_t off, uint64_t len,
+                                const uint8_t *data)
 {
-    if (s->blk && blk_supports_write_perm(s->blk)) {
-        if (blk_pwrite(s->blk, off, len, s->storage + off, 0) < 0) {
+    if (s->blk) {
+        if (!blk_supports_write_perm(s->blk) ||
+            blk_pwrite(s->blk, off, len, data, 0) < 0) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "spi-nand: write to backing file failed\n");
+            return false;
         }
     }
+    memcpy(s->storage + off, data, len);
+    return true;
 }
 
 static void spinand_do_page_read(SpiNandState *s, uint32_t page)
@@ -126,6 +131,7 @@ static void spinand_do_program(SpiNandState *s, uint32_t page)
     uint32_t page_count = s->pages_per_block * s->blocks;
     uint64_t off;
     uint32_t i;
+    g_autofree uint8_t *data = NULL;
 
     if (!(s->feat_status & STATUS_WEL)) {
         s->feat_status |= STATUS_PFAIL;
@@ -137,17 +143,21 @@ static void spinand_do_program(SpiNandState *s, uint32_t page)
         return;
     }
     off = (uint64_t)page * raw_page_size(s);
+    data = g_malloc(raw_page_size(s));
     /* NAND programming can only clear bits. */
     for (i = 0; i < raw_page_size(s); i++) {
-        s->storage[off + i] &= s->cache[i];
+        data[i] = s->storage[off + i] & s->cache[i];
     }
-    spinand_flush_range(s, off, raw_page_size(s));
+    if (!spinand_write_range(s, off, raw_page_size(s), data)) {
+        s->feat_status |= STATUS_PFAIL;
+    }
 }
 
 static void spinand_do_erase(SpiNandState *s, uint32_t page)
 {
     uint32_t block = page / s->pages_per_block;
     uint64_t off, len;
+    g_autofree uint8_t *data = NULL;
 
     if (!(s->feat_status & STATUS_WEL)) {
         s->feat_status |= STATUS_EFAIL;
@@ -160,8 +170,11 @@ static void spinand_do_erase(SpiNandState *s, uint32_t page)
     }
     len = (uint64_t)raw_page_size(s) * s->pages_per_block;
     off = (uint64_t)block * len;
-    memset(s->storage + off, 0xff, len);
-    spinand_flush_range(s, off, len);
+    data = g_malloc(len);
+    memset(data, 0xff, len);
+    if (!spinand_write_range(s, off, len, data)) {
+        s->feat_status |= STATUS_EFAIL;
+    }
 }
 
 static uint8_t *spinand_feature_ptr(SpiNandState *s, uint8_t addr)
@@ -333,6 +346,12 @@ static void spinand_realize(SSIPeripheral *dev, Error **errp)
         error_setg(errp, "spi-nand: geometry properties must be non-zero");
         return;
     }
+    if (s->page_size > UINT32_MAX - s->oob_size ||
+        (uint64_t)s->pages_per_block * s->blocks > 0x1000000ULL ||
+        storage_size(s) > SIZE_MAX) {
+        error_setg(errp, "spi-nand: geometry exceeds addressable storage");
+        return;
+    }
     if (!s->id_len || s->id_len > sizeof(s->id)) {
         error_setg(errp, "spi-nand: id-len must be between 1 and %zu",
                    sizeof(s->id));
@@ -363,7 +382,11 @@ static void spinand_realize(SSIPeripheral *dev, Error **errp)
         }
     }
 
-    s->storage = g_malloc(size);
+    s->storage = g_try_malloc(size);
+    if (!s->storage) {
+        error_setg(errp, "spi-nand: cannot allocate flash storage");
+        return;
+    }
     s->cache = g_malloc(raw_page_size(s));
     memset(s->storage, 0xff, size);
     memset(s->cache, 0xff, raw_page_size(s));
@@ -412,6 +435,14 @@ static const Property spinand_props[] = {
     DEFINE_PROP_UINT32("id-len", SpiNandState, id_len, 3),
 };
 
+static void spinand_finalize(Object *obj)
+{
+    SpiNandState *s = SPI_NAND(obj);
+
+    g_free(s->storage);
+    g_free(s->cache);
+}
+
 static void spinand_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -430,6 +461,7 @@ static const TypeInfo spinand_info = {
     .name = TYPE_SPI_NAND,
     .parent = TYPE_SSI_PERIPHERAL,
     .instance_size = sizeof(SpiNandState),
+    .instance_finalize = spinand_finalize,
     .class_init = spinand_class_init,
 };
 

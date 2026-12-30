@@ -16,6 +16,7 @@
 #include "hw/core/sysbus.h"
 #include "net/net.h"
 #include "qom/object.h"
+#include "qemu/timer.h"
 
 struct AirohaGswState;
 struct AirohaEthState;
@@ -31,10 +32,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(AirohaEthState, AIROHA_ETH)
 #define AIROHA_ETH_NUM_TX_IRQ_QUEUES 2
 
 typedef struct AirohaQdmaIrqQueue {
+    struct AirohaQdmaState *qdma;
+    QEMUTimer *timer;
+    int id;
     uint32_t rd;
     uint32_t wr;
     uint32_t pending;
 } AirohaQdmaIrqQueue;
+
+typedef struct AirohaQdmaTxFrame {
+    uint8_t *data;
+    size_t len;
+    uint32_t msg0;
+    uint32_t msg1;
+    bool active;
+    bool drop;
+} AirohaQdmaTxFrame;
 
 #define AIROHA_ETH_NUM_TRTCM_BLOCKS 4
 #define AIROHA_ETH_NUM_TRTCM_PARAMS 512
@@ -58,6 +71,7 @@ typedef struct AirohaQdmaState {
     MemoryRegion iomem;
     uint32_t regs[0x2000 / 4];
     AirohaQdmaIrqQueue tx_irq[AIROHA_ETH_NUM_TX_IRQ_QUEUES];
+    AirohaQdmaTxFrame tx_frame[AIROHA_ETH_NUM_TX_RINGS];
     AirohaQdmaTrtcmBlock trtcm[AIROHA_ETH_NUM_TRTCM_BLOCKS];
 } AirohaQdmaState;
 

@@ -15,7 +15,7 @@
  *    keeps the internal MSDC_CFG.RST and MSDC_FIFOCS.CLR software resets.
  *  - The eMMC source clock is EN7581_CLK_EMMC (200/150 MHz) and the
  *    second register window at 0x1fa0c000 is only used by the mt7986+
- *    "top base" variant, not by the mt7622-compatible AN7581 binding.
+ *    "top base" variant and by the AN7581 prplOS driver.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -49,6 +49,7 @@
 #define MSDC_DMA_CA     0x94
 #define MSDC_DMA_CTRL   0x98
 #define MSDC_DMA_CFG    0x9c
+#define MSDC_DMA_LENGTH 0xa8
 
 #define CFG_RST         BIT(2)
 #define CFG_PIO         BIT(3)
@@ -59,6 +60,11 @@
 #define INT_CMDRDY      BIT(8)
 #define INT_CMDTMO      BIT(9)
 #define INT_XFER_COMPL  BIT(12)
+#define INT_DMA_DONE    BIT(13)
+#define INT_DATTO       BIT(14)
+#define INT_BD_CS_ERR   BIT(17)
+#define INT_GPD_CS_ERR  BIT(18)
+#define INT_DMA_EMPTY   BIT(6)
 
 #define FIFOCS_CLR      BIT(31)
 #define FIFO_SIZE       128
@@ -178,55 +184,146 @@ static void msdc_start_command(AirohaMsdcState *s, uint32_t raw)
  * Linux: one GPD with BDP set points at a chain of BDs, each a buffer
  * (address with 4 high bits in bd_info[31:28], length in [23:0]).
  */
+static bool msdc_descriptor_valid(AirohaMsdcState *s, const void *data)
+{
+    const uint8_t *bytes = data;
+    unsigned len = (s->regs[MSDC_DMA_CFG / 4] & BIT(16)) ? 12 : 16;
+    uint8_t sum = 0;
+
+    if (!(s->regs[MSDC_DMA_CFG / 4] & BIT(1))) {
+        return true;
+    }
+    for (unsigned i = 0; i < len; i++) {
+        sum += bytes[i];
+    }
+    return sum == 0xff;
+}
+
 static void msdc_dma_start(AirohaMsdcState *s)
 {
     uint64_t gpd = ((uint64_t)(s->regs[DMA_SA_H4BIT / 4] & 0xf) << 32) |
                    s->regs[MSDC_DMA_SA / 4];
     uint32_t g[4], b[4];
     uint64_t bd;
-    g_autofree uint8_t *buf = NULL;
+    uint8_t buf[4096];
     int guard = 4096;
 
-    dma_memory_read(&address_space_memory, gpd, g, sizeof(g),
-                    MEMTXATTRS_UNSPECIFIED);
+    if (!(s->regs[MSDC_DMA_CTRL / 4] & BIT(8))) {
+        uint32_t left = MIN(s->regs[MSDC_DMA_LENGTH / 4], s->xfer_left);
+
+        if (!left) {
+            goto dma_error;
+        }
+        while (left) {
+            uint32_t len = MIN(left, sizeof(buf));
+
+            if (s->xfer_write) {
+                if (dma_memory_read(&address_space_memory, gpd, buf, len,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    goto dma_error;
+                }
+                sdbus_write_data(&s->sdbus, buf, len);
+            } else {
+                sdbus_read_data(&s->sdbus, buf, len);
+                if (dma_memory_write(&address_space_memory, gpd, buf, len,
+                                     MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    goto dma_error;
+                }
+            }
+            gpd += len;
+            left -= len;
+            s->xfer_left -= len;
+        }
+        s->regs[MSDC_DMA_CA / 4] = gpd;
+        msdc_raise(s, INT_DMA_DONE);
+        if (!s->xfer_left) {
+            msdc_xfer_done(s);
+        }
+        return;
+    }
+
+    if (dma_memory_read(&address_space_memory, gpd, g, sizeof(g),
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        goto dma_error;
+    }
+    if (!(le32_to_cpu(g[0]) & BIT(0))) {
+        msdc_raise(s, INT_DMA_EMPTY);
+        return;
+    }
+    if (!msdc_descriptor_valid(s, g)) {
+        msdc_raise(s, INT_GPD_CS_ERR);
+        return;
+    }
     for (int i = 0; i < 4; i++) {
         g[i] = le32_to_cpu(g[i]);
     }
     if (!(g[0] & GPD_BDP)) {
         qemu_log_mask(LOG_UNIMP, "airoha-msdc: GPD without BDs\n");
-        msdc_xfer_done(s);
-        return;
+        goto dma_error;
     }
     bd = ((uint64_t)((g[0] >> 28) & 0xf) << 32) | g[2];
     while (s->xfer_left && guard--) {
         uint64_t addr;
         uint32_t len;
 
-        dma_memory_read(&address_space_memory, bd, b, sizeof(b),
-                        MEMTXATTRS_UNSPECIFIED);
+        if (dma_memory_read(&address_space_memory, bd, b, sizeof(b),
+                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            goto dma_error;
+        }
+        if (!msdc_descriptor_valid(s, b)) {
+            msdc_raise(s, INT_BD_CS_ERR);
+            return;
+        }
         for (int i = 0; i < 4; i++) {
             b[i] = le32_to_cpu(b[i]);
         }
         addr = ((uint64_t)((b[0] >> 28) & 0xf) << 32) | b[2];
         len = MIN(b[3] & 0xffffff, s->xfer_left);
-        buf = g_realloc(buf, MAX(len, 1));
-        if (s->xfer_write) {
-            dma_memory_read(&address_space_memory, addr, buf, len,
-                            MEMTXATTRS_UNSPECIFIED);
-            sdbus_write_data(&s->sdbus, buf, len);
-        } else {
-            sdbus_read_data(&s->sdbus, buf, len);
-            dma_memory_write(&address_space_memory, addr, buf, len,
-                             MEMTXATTRS_UNSPECIFIED);
+        if (!len) {
+            goto dma_error;
         }
-        s->xfer_left -= len;
+        while (len) {
+            uint32_t n = MIN(len, sizeof(buf));
+
+            if (s->xfer_write) {
+                if (dma_memory_read(&address_space_memory, addr, buf, n,
+                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    goto dma_error;
+                }
+                sdbus_write_data(&s->sdbus, buf, n);
+            } else {
+                sdbus_read_data(&s->sdbus, buf, n);
+                if (dma_memory_write(&address_space_memory, addr, buf, n,
+                                     MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                    goto dma_error;
+                }
+            }
+            addr += n;
+            len -= n;
+            s->xfer_left -= n;
+        }
         if (b[0] & BD_EOL) {
             break;
         }
         bd = ((uint64_t)((b[0] >> 24) & 0xf) << 32) | b[1];
     }
-    s->xfer_left = 0;
+    if (s->xfer_left) {
+        goto dma_error;
+    }
+    g[0] = cpu_to_le32(g[0] & ~BIT(0)); /* release GPD ownership */
+    if (dma_memory_write(&address_space_memory, gpd, g, sizeof(g[0]),
+                         MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        goto dma_error;
+    }
+    msdc_raise(s, INT_DMA_DONE);
     msdc_xfer_done(s);
+    return;
+
+dma_error:
+    qemu_log_mask(LOG_GUEST_ERROR, "airoha-msdc: incomplete DMA transfer\n");
+    s->xfer_left = 0;
+    s->auto_stop = false;
+    msdc_raise(s, INT_DATTO);
 }
 
 static void msdc_reset_fifo(AirohaMsdcState *s)
@@ -287,8 +384,10 @@ static uint64_t msdc_read(void *opaque, hwaddr addr, unsigned size)
                ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
     }
     case SDC_STS:
-    case MSDC_DMA_CFG:          /* DMA not active */
         return 0;
+    case MSDC_DMA_CFG:          /* synchronous DMA is not active */
+        v &= ~BIT(0);
+        break;
     case MSDC_DMA_CTRL:
         v &= ~(DMA_CTRL_START | DMA_CTRL_STOP);
         break;
@@ -307,6 +406,10 @@ static void msdc_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t v = val;
     hwaddr a;
 
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
     if (addr + size > AIROHA_MSDC_MMIO_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "airoha-msdc: write out of range 0x%" HWADDR_PRIx
@@ -314,6 +417,15 @@ static void msdc_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     a = addr & ~3;
+    if (size < 4) {
+        uint32_t sh = (addr & 3) * 8;
+        uint32_t mask = ((1ULL << (size * 8)) - 1) << sh;
+
+        v = (v << sh) & mask;
+        if (a != MSDC_INT && a != MSDC_TXDATA) {
+            v |= s->regs[a / 4] & ~mask;
+        }
+    }
 
     switch (a) {
     case MSDC_CFG:
@@ -363,12 +475,6 @@ static void msdc_write(void *opaque, hwaddr addr, uint64_t val,
         }
         return;
     }
-    if (size < 4) {
-        uint32_t sh = (addr & 3) * 8;
-        uint32_t m = ((1ULL << (size * 8)) - 1) << sh;
-
-        v = (s->regs[a / 4] & ~m) | ((v << sh) & m);
-    }
     s->regs[a / 4] = v;
 }
 
@@ -407,6 +513,10 @@ static void msdc_top_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t v = val;
     hwaddr a;
 
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
+
     if (addr + size > AIROHA_MSDC_TOP_SIZE || size > 4) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "airoha-msdc: top write out of range 0x%" HWADDR_PRIx
@@ -439,6 +549,9 @@ static void msdc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->top_regs, 0, sizeof(s->top_regs));
+    s->regs[MSDC_CFG / 4] = 0x02000099;
+    s->regs[MSDC_DMA_CTRL / 4] = 0x6008;
+    s->regs[MSDC_DMA_CFG / 4] = 4;
     msdc_reset_fifo(s);
     qemu_irq_lower(s->irq);
 }

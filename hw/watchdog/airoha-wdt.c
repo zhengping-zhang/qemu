@@ -108,17 +108,17 @@ static void airoha_wdt_update_cur(AirohaWdtState *s)
     uint64_t elapsed_ns, elapsed_ticks, freq;
     int64_t now;
 
-    if (!(s->ctrl & TIMER3_ENABLE) || !s->load) {
+    if (!(s->ctrl & TIMER3_ENABLE)) {
         return;
     }
 
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     elapsed_ns = now > s->start_ns ? (uint64_t)(now - s->start_ns) : 0;
-    freq = airoha_wdt_freq(s);
+    freq = s->tick_freq;
     elapsed_ticks = muldiv64(elapsed_ns, (uint32_t)freq,
                              NANOSECONDS_PER_SECOND);
-    s->cur = elapsed_ticks >= s->load ? 0 :
-             (uint32_t)(s->load - elapsed_ticks);
+    s->cur = elapsed_ticks >= s->start_count ? 0 :
+             (uint32_t)(s->start_count - elapsed_ticks);
 }
 
 /*
@@ -138,6 +138,8 @@ static void airoha_wdt_schedule(AirohaWdtState *s)
     }
 
     s->start_ns = now;
+    s->start_count = s->cur;
+    s->tick_freq = airoha_wdt_freq(s);
     if (!s->load) {
         s->cur = 0;
         return;
@@ -164,6 +166,15 @@ static void airoha_wdt_schedule(AirohaWdtState *s)
         } else {
             s->ctrl |= TIMER3_INT;
         }
+    }
+    airoha_wdt_update_irq(s);
+}
+
+void airoha_wdt_clock_changed(AirohaWdtState *s)
+{
+    if (s->ctrl & TIMER3_ENABLE) {
+        airoha_wdt_update_cur(s);
+        airoha_wdt_schedule(s);
     }
 }
 
@@ -220,6 +231,8 @@ static void airoha_wdt_reset(DeviceState *dev)
     s->threshold = 0;
     s->reload = 0;
     s->start_ns = 0;
+    s->start_count = s->cur;
+    s->tick_freq = airoha_wdt_freq(s);
     airoha_wdt_update_irq(s);
 }
 
@@ -253,6 +266,10 @@ static void airoha_wdt_write(void *opaque, hwaddr addr,
 {
     AirohaWdtState *s = opaque;
     uint32_t w = (uint32_t)value;
+
+    if (device_is_in_reset(DEVICE(s))) {
+        return;
+    }
 
     switch (addr) {
     case AIROHA_WDT_REG_CTRL: {

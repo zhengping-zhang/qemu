@@ -751,6 +751,33 @@ F: tests/functional/alpha/test_clipper.py
 
 ARM Machines
 ------------
+Airoha AN7581
+M: Zhengping Zhang <zhengping.zhang@airoha.com>
+L: qemu-arm@nongnu.org
+S: Maintained
+F: hw/arm/airoha-*.c
+F: hw/i2c/airoha-i2c.c
+F: hw/misc/airoha-syscon.c
+F: hw/net/airoha-*.c
+F: hw/net/as21xxx-phy.c
+F: hw/net/mt7992_wifi.c
+F: hw/sd/airoha-msdc.c
+F: hw/ssi/airoha-snfi.c
+F: hw/ssi/spi-nand.c
+F: hw/watchdog/airoha-wdt.c
+F: include/hw/arm/airoha-*.h
+F: include/hw/i2c/airoha-i2c.h
+F: include/hw/misc/airoha-syscon.h
+F: include/hw/net/airoha-*.h
+F: include/hw/net/as21xxx-phy.h
+F: include/hw/net/mt7992_wifi.h
+F: include/hw/sd/airoha-msdc.h
+F: include/hw/ssi/airoha-snfi.h
+F: include/hw/ssi/spi-nand.h
+F: include/hw/watchdog/airoha-wdt.h
+F: docs/system/arm/airoha-an7581.rst
+F: tests/qtest/airoha-an7581-test.c
+
 Allwinner-a10
 M: Peter Maydell <peter.maydell@linaro.org>
 R: Strahinja Jankovic <strahinja.p.jankovic@gmail.com>
